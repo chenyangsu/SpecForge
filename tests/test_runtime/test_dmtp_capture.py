@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import importlib.util
 import json
 import math
 import sys
@@ -29,6 +31,7 @@ from specforge.algorithms.objectives.inputs import (
 from specforge.application.composition import resolve_run
 from specforge.checkpoint.formats.native.models.qwen3_5 import build_native_mtp_config
 from specforge.config.draft.architecture.dmtp import MTPFeatureSpec
+from specforge.config.draft.norm import RMSNormSpec
 from specforge.inference.adapters.server_capture import (
     ServerCaptureFailure,
     ServerCaptureSchema,
@@ -1281,6 +1284,175 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
         self.assertEqual(
             host_out["anchors"][host_out["anchor_keep"]].tolist(), [1, 2, 3, 4, 5, 6]
         )
+
+    def test_dmtp_chunked_loss_matches_unchunked_loss_grads_and_diagnostics(self):
+        from specforge.algorithms.objectives.predictions import block_chunk_size
+
+        torch.manual_seed(11)
+        draft = _dmtp_server_capture_draft()
+        unchunked_model = build_draft_model(draft, backend="sdpa", dtype=torch.float32)
+        chunked_model = copy.deepcopy(unchunked_model)
+        seq_len = 16
+        batch = {
+            "input_ids": torch.randint(0, draft.vocab_size, (2, seq_len)),
+            "loss_mask": torch.ones((2, seq_len), dtype=torch.long),
+            "hidden_states": torch.randn((2, seq_len, draft.hidden_size * 2)),
+            "mtp_hidden_states": torch.randn(
+                (2, seq_len, draft.spec_config.mtp_features.hidden_size)
+            ),
+        }
+        batch["loss_mask"][:, 0] = 0
+        drawn = host_anchor_inputs(
+            batch, num_anchors=6, seed=99, sample_ids=["a", "b"], epoch=0, min_anchor=1
+        )
+        batch["anchors"] = drawn["anchors"]
+        batch["anchor_keep"] = drawn["anchor_keep"]
+
+        default_rt = build_objective_model(unchunked_model, options={"num_anchors": 6})
+        prediction_batch = default_rt.objective(
+            default_rt, batch, step=0, total_steps=1
+        )
+        self.assertEqual(prediction_batch.chunk_size, block_chunk_size(batch))
+
+        rt_unchunked = build_objective_model(
+            unchunked_model,
+            options={"num_anchors": 6},
+            loss={"execution": {"chunk_size": 0}},
+        )
+        rt_chunked = build_objective_model(
+            chunked_model,
+            options={"num_anchors": 6},
+            loss={"execution": {"chunk_size": 2}},
+        )
+        out_u = rt_unchunked(
+            batch, step=0, total_steps=1, collect_detailed_metrics=True
+        )
+        out_c = rt_chunked(batch, step=0, total_steps=1, collect_detailed_metrics=True)
+        torch.testing.assert_close(out_c.loss, out_u.loss, atol=1e-6, rtol=1e-6)
+        out_u.loss.backward()
+        out_c.loss.backward()
+        for (name, p_u), (_, p_c) in zip(
+            unchunked_model.named_parameters(),
+            chunked_model.named_parameters(),
+            strict=True,
+        ):
+            if p_u.grad is None:
+                self.assertIsNone(p_c.grad, name)
+                continue
+            torch.testing.assert_close(
+                p_c.grad, p_u.grad, atol=1e-5, rtol=1e-5, msg=name
+            )
+        self.assertEqual(set(out_c.ratios), set(out_u.ratios))
+        for key in out_u.ratios:
+            for actual, expected in zip(
+                out_c.ratios[key], out_u.ratios[key], strict=True
+            ):
+                torch.testing.assert_close(
+                    actual, expected, atol=1e-5, rtol=1e-5, msg=key
+                )
+        self.assertEqual(set(out_c.sums), set(out_u.sums))
+        for key in out_u.sums:
+            torch.testing.assert_close(
+                out_c.sums[key], out_u.sums[key], atol=1e-5, rtol=1e-5, msg=key
+            )
+
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and importlib.util.find_spec("liger_kernel") is not None,
+        "requires CUDA and liger_kernel",
+    )
+    def test_dmtp_liger_kernels_match_eager_forward_and_backward(self):
+        from specforge.modeling.draft.layers.kernels import (
+            configure_kernels,
+            liger_hidden_act,
+        )
+
+        device = torch.device("cuda:0")
+        for weight_offset in (0, 1):
+            for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 1e-2)):
+                with self.subTest(weight_offset=weight_offset, dtype=dtype):
+                    torch.manual_seed(7)
+                    draft = replace(
+                        _dmtp_server_capture_draft(),
+                        norm_config=RMSNormSpec(
+                            eps=1e-6, weight_offset=weight_offset, has_weight=True
+                        ),
+                    )
+                    eager_model = build_draft_model(
+                        draft, backend="sdpa", device=device, dtype=dtype
+                    )
+                    liger_model = copy.deepcopy(eager_model)
+                    self.assertEqual(liger_hidden_act(liger_model), "silu")
+                    configure_kernels(liger_model, use_liger=True)
+                    self.assertIsNotNone(
+                        liger_model.mtp_fusion.pre_fc_norm_embedding.liger_norm
+                    )
+                    self.assertIsNotNone(
+                        liger_model.mtp_fusion.pre_fc_norm_hidden.liger_norm
+                    )
+
+                    seq_len = 16
+                    batch = {
+                        "input_ids": torch.randint(
+                            0, draft.vocab_size, (2, seq_len), device=device
+                        ),
+                        "loss_mask": torch.ones(
+                            (2, seq_len), device=device, dtype=torch.long
+                        ),
+                        "hidden_states": torch.randn(
+                            (2, seq_len, draft.hidden_size * 2),
+                            device=device,
+                            dtype=dtype,
+                        ),
+                        "mtp_hidden_states": torch.randn(
+                            (2, seq_len, draft.spec_config.mtp_features.hidden_size),
+                            device=device,
+                            dtype=dtype,
+                        ),
+                    }
+                    batch["loss_mask"][:, 0] = 0
+                    drawn = host_anchor_inputs(
+                        batch,
+                        num_anchors=6,
+                        seed=42,
+                        sample_ids=["a", "b"],
+                        epoch=0,
+                        min_anchor=1,
+                    )
+                    batch["anchors"] = drawn["anchors"].to(device)
+                    batch["anchor_keep"] = drawn["anchor_keep"].to(device)
+
+                    eager_rt = build_objective_model(
+                        eager_model, options={"num_anchors": 6}
+                    )
+                    liger_rt = build_objective_model(
+                        liger_model, options={"num_anchors": 6}
+                    )
+                    eager_out = eager_rt(batch, step=0, total_steps=1)
+                    liger_out = liger_rt(batch, step=0, total_steps=1)
+                    torch.testing.assert_close(
+                        liger_out.loss.float(),
+                        eager_out.loss.float(),
+                        atol=tol,
+                        rtol=tol,
+                    )
+                    eager_out.loss.backward()
+                    liger_out.loss.backward()
+                    for (name, p_e), (_, p_l) in zip(
+                        eager_model.named_parameters(),
+                        liger_model.named_parameters(),
+                        strict=True,
+                    ):
+                        if p_e.grad is None:
+                            self.assertIsNone(p_l.grad, name)
+                            continue
+                        torch.testing.assert_close(
+                            p_l.grad.float(),
+                            p_e.grad.float(),
+                            atol=tol,
+                            rtol=tol,
+                            msg=name,
+                        )
 
 
 if __name__ == "__main__":
