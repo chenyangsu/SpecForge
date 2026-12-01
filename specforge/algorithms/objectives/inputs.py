@@ -194,6 +194,7 @@ def prepare_blocks(
     context_offset=0,
     prefix=False,
     min_anchor=0,
+    known_prefix_tokens=1,
 ):
     """Sample adjacent supervised anchors and isolate each independent draft block.
 
@@ -240,9 +241,10 @@ def prepare_blocks(
         allowed = (allowed | ~prediction).long().cumprod(-1).bool() & allowed
     weights = (allowed & prediction).float()
     noisy = torch.full_like(labels, spec.target_features.mask_token_id)
-    noisy[..., 0] = gather(ids, anchors + input_offset).masked_fill(
-        ~keep, spec.target_features.mask_token_id
-    )
+    for slot in range(known_prefix_tokens):
+        noisy[..., slot] = gather(ids, anchors + input_offset + slot).masked_fill(
+            ~keep, spec.target_features.mask_token_id
+        )
     query = positions.flatten(1)
     context = torch.arange(ids.shape[1], device=ids.device).expand(ids.shape[0], -1)
     keys = torch.cat((context, query), dim=1)

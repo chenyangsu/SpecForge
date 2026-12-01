@@ -242,11 +242,22 @@ class DMTPLiveTest(unittest.TestCase):
             residual_config=StandardResidualSpec(),
             rope_parameters=DefaultRoPESpec(rope_theta=10000000.0),
             spec_config=DMTPSpec(
-                block=ExternalFirstBlockSpec(block_size=3),
+                block=ExternalFirstBlockSpec(
+                    block_size=4, mtp_drop_anchor=False, mtp_t1_input_slot=1
+                ),
                 target_features=TargetFeatureSpec(
                     hidden_size=5120, mask_token_id=248070, target_layer_ids=(1,)
                 ),
-                mtp_features=MTPFeatureSpec(hidden_size=5120),
+                mtp_features=MTPFeatureSpec(
+                    hidden_size=5120,
+                    conditioning="residual_lowrank",
+                    residual_rank=256,
+                    residual_eps=1e-6,
+                ),
+                selector_rank=256,
+                selector_top_k=16,
+                output_multiplier=1.0,
+                final_logit_softcapping=None,
             ),
             target_bindings=(),
             target_logit_transform=None,

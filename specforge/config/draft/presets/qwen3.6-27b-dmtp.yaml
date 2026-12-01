@@ -10,7 +10,7 @@ max_position_embeddings: 262144
 initializer_range: 0.02
 tie_word_embeddings: false
 attention_configs:
-  full_attention:
+  sliding_attention:
     type: gqa
     rope_parameters: null
     num_attention_heads: 32
@@ -23,25 +23,29 @@ attention_configs:
     attention_bias: false
     output_gate: false
     is_causal: false
-    sliding_window: null
+    sliding_window: 4096
     attention_dropout: 0.0
 mlp_configs:
   default:
     type: dense
     intermediate_size: 17408
     hidden_act: silu
-conv_configs: {}
+conv_configs:
+  default:
+    type: grouped_causal
+    kernel_size: 2
+    group_size: 16
 layer_configs:
-  full_attention:
-    attention: full_attention
+  sliding_attention:
+    attention: sliding_attention
     mlp: default
-    sublayer_conv: null
+    sublayer_conv: default
 layer_types:
-- full_attention
-- full_attention
-- full_attention
-- full_attention
-- full_attention
+- sliding_attention
+- sliding_attention
+- sliding_attention
+- sliding_attention
+- sliding_attention
 num_hidden_layers: 5
 norm_config:
   type: rms
@@ -57,7 +61,9 @@ rope_parameters:
   partial_rotary_factor: 1.0
 spec_config:
   block:
-    block_size: 7
+    block_size: 8
+    mtp_drop_anchor: false
+    mtp_t1_input_slot: 1
   target_features:
     hidden_size: 5120
     mask_token_id: 248070
@@ -69,6 +75,13 @@ spec_config:
     - 61
   mtp_features:
     hidden_size: 5120
+    conditioning: residual_lowrank
+    residual_rank: 256
+    residual_eps: 1.0e-06
+  selector_rank: 256
+  selector_top_k: 16
+  output_multiplier: 1.0
+  final_logit_softcapping: null
 target_bindings:
 - embed_tokens
 - lm_head

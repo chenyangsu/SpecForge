@@ -147,11 +147,40 @@ python -m sglang.launch_server \
 When enabled, `/server_info` advertises `spec_capture_mtp_hidden: true` along
 with `spec_capture_mtp_attention_backend` on the writer rank.
 
+### Draft block layout & conditioning settings
+
+Canonical `DMTPDraftModel` configures both the block layout and the T1
+conditioning adapter explicitly in `spec_config`:
+
+- `spec_config.block.mtp_drop_anchor` and `spec_config.block.mtp_t1_input_slot`
+  select the draft block layout:
+  - `mtp_drop_anchor: false`, `mtp_t1_input_slot: 1` (`block_size: 8`):
+    dual-anchor `[A, T1, MASK × 6]` (`known_prefix_tokens = 2`, aligned with
+    released DMTP 27B/120B checkpoints).
+  - `mtp_drop_anchor: true`, `mtp_t1_input_slot: 0` (`block_size: 7`):
+    dropped-anchor `[T1, MASK × 6]` (`known_prefix_tokens = 1`).
+- `spec_config.mtp_features.conditioning` selects the T1 adapter:
+  - `residual_lowrank` (with `residual_rank: 256`): weightless RMSNorm on
+    `h_MTP` followed by `up(silu(down(·)))` with zero-initialized `up`, added
+    as a residual to `e_T1` (27B style).
+  - `residual_fusion`: normalized `[e_T1, h_MTP]` projection with
+    zero-initialized `fc`, added as a residual to `e_T1` (120B style).
+  - `replace`: normalized `[e_T1, h_MTP]` projection replacing `e_T1`.
+- Optional DFlash2 sublayer convolutions (`conv_configs` + `sublayer_conv`) and
+  `CandidateSelector` (`selector_rank`, `selector_top_k`) compose directly on
+  `DMTPDraftModel`.
+
+> [!NOTE]
+> SGLang serving export (`specforge export --format sglang`) for
+> `DMTPDraftModel` remains gated until upstream DMTP serving support
+> ([SGLang PR #50270](https://github.com/sgl-project/sglang/pull/50270)) is
+> merged and pinned.
+
 ### Online disaggregated training
 
 Run canonical `specforge train` against the capture server using the bundled
-preset (`specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml`) and example
-configuration (`examples/configs/online/disaggregated/external/qwen3.6-27b-dmtp.yaml`):
+dual-anchor DFlash2 DMTP preset (`specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml`)
+and example configuration (`examples/configs/online/disaggregated/external/qwen3.6-27b-dmtp.yaml`):
 
 ```bash
 specforge train -c examples/configs/online/disaggregated/external/qwen3.6-27b-dmtp.yaml

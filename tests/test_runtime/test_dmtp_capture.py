@@ -30,7 +30,10 @@ from specforge.algorithms.objectives.inputs import (
 )
 from specforge.application.composition import resolve_run
 from specforge.checkpoint.formats.native.models.qwen3_5 import build_native_mtp_config
+from specforge.config.draft.architecture.block import ExternalFirstBlockSpec
 from specforge.config.draft.architecture.dmtp import MTPFeatureSpec
+from specforge.config.draft.conv import GroupedCausalConvSpec
+from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.norm import RMSNormSpec
 from specforge.inference.adapters.server_capture import (
     ServerCaptureFailure,
@@ -73,8 +76,9 @@ def _dmtp_server_capture_draft():
         draft,
         spec_config=replace(
             draft.spec_config,
-            mtp_features=MTPFeatureSpec(
-                hidden_size=draft.spec_config.target_features.hidden_size
+            mtp_features=replace(
+                draft.spec_config.mtp_features,
+                hidden_size=draft.spec_config.target_features.hidden_size,
             ),
         ),
     )
@@ -1226,6 +1230,134 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
         ]
         # Every visited DMTP round advances at least 2 tokens conditioned on T1.
         self.assertGreaterEqual(walk_num.item() / walk_den.item(), 2.0)
+
+    def test_dual_anchor_dflash2_dmtp_objective_alignment_selector_and_diagnostics(
+        self,
+    ):
+        from specforge.modeling.draft.layers.attention.masks import dense_attention_mask
+
+        torch.manual_seed(3)
+        base = _dmtp_server_capture_draft()
+        draft = replace(
+            base,
+            conv_configs={"conv": GroupedCausalConvSpec(kernel_size=2, group_size=8)},
+            layer_configs={
+                "full_dense": LayerSpec(
+                    attention="full", mlp="dense", sublayer_conv="conv"
+                )
+            },
+            spec_config=replace(
+                base.spec_config,
+                block=ExternalFirstBlockSpec(
+                    block_size=5, mtp_drop_anchor=False, mtp_t1_input_slot=1
+                ),
+                mtp_features=MTPFeatureSpec(
+                    hidden_size=32,
+                    conditioning="residual_lowrank",
+                    residual_rank=8,
+                    residual_eps=1e-6,
+                ),
+                selector_rank=8,
+                selector_top_k=4,
+            ),
+        )
+        seq_len = 12
+        batch = {
+            "input_ids": torch.arange(seq_len, dtype=torch.long).unsqueeze(0),
+            "loss_mask": torch.tensor(
+                [[0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]], dtype=torch.long
+            ),
+            "hidden_states": torch.randn(1, seq_len, 64),
+            "mtp_hidden_states": torch.randn(1, seq_len, 32),
+        }
+        block = draft.spec_config.block
+        blocks = prepare_blocks(
+            draft,
+            batch,
+            num_anchors=3,
+            input_offset=block.input_offset,
+            label_offset=block.input_offset,
+            context_offset=draft.spec_config.context_end_offset,
+            known_prefix_tokens=block.known_prefix_tokens,
+            min_anchor=1,
+        )
+        # Dual-anchor layout: slot 0 = A, slot 1 = T1, slots 2..4 = MASK.
+        block_ids = blocks.input_ids.reshape_as(blocks.labels)
+        self.assertTrue(torch.equal(block_ids[..., 0], blocks.anchors))
+        self.assertTrue(torch.equal(block_ids[..., 1], blocks.anchors + 1))
+        self.assertTrue(
+            torch.all(
+                block_ids[..., 2:] == draft.spec_config.target_features.mask_token_id
+            )
+        )
+        # Only suffix slots 2..4 are supervised; predecessor of slot 2 is T1 (anchor + 1).
+        self.assertFalse(blocks.weights[..., :2].any())
+        self.assertTrue(blocks.weights[..., 2:].any())
+        self.assertTrue(torch.equal(blocks.predecessors[..., 2], blocks.anchors + 1))
+        # Target context stops strictly before A (keys 0 .. anchor - 1).
+        visible = dense_attention_mask(
+            blocks.layer_inputs[0].attention_layout,
+            is_causal=False,
+            sliding_window=None,
+        )[0, 0]
+        for idx, anchor in enumerate(blocks.anchors[0].tolist()):
+            self.assertTrue(visible[idx * 5, :anchor].all())
+            self.assertFalse(visible[idx * 5, anchor:seq_len].any())
+
+        # Full objective forward/backward trains backbone, fusion, mtp_fusion, and selector.
+        model = build_draft_model(draft, backend="sdpa", dtype=torch.float32)
+        runtime = build_objective_model(model, options={"num_anchors": 3})
+        result = runtime(batch, step=0, total_steps=2, collect_detailed_metrics=True)
+        self.assertTrue(torch.isfinite(result.loss))
+        result.loss.backward()
+        for name in (
+            "mtp_fusion.up.weight",
+            "candidate_selector.successor_codebook",
+            "backbone.layers.0.attention_conv.kernel_projection.weight",
+        ):
+            param = model.get_parameter(name)
+            self.assertIsNotNone(param.grad, name)
+            self.assertGreater(param.grad.abs().sum().item(), 0.0, name)
+        # After one step moves zero-initialized factors off zero, upstream factors train too.
+        with torch.no_grad():
+            for param in model.parameters():
+                if param.grad is not None:
+                    param -= 1e-2 * param.grad
+                    param.grad = None
+        step1 = runtime(batch, step=1, total_steps=2, collect_detailed_metrics=False)
+        step1.loss.backward()
+        for name in (
+            "mtp_fusion.down.weight",
+            "candidate_selector.hidden_projection.weight",
+            "candidate_selector.predecessor_codebook",
+        ):
+            param = model.get_parameter(name)
+            self.assertIsNotNone(param.grad, name)
+            self.assertGreater(param.grad.abs().sum().item(), 0.0, name)
+
+        # Diagnostics use dmtp/* with prediction_start=2 (position_1..position_3 only).
+        all_keys = set(result.ratios.keys()) | set(result.sums.keys())
+        self.assertFalse(any(k.startswith(("dflash/", "dflash2/")) for k in all_keys))
+        self.assertIn(
+            "dmtp/hard_label/t1_conditioned_walk_accepted_length", result.ratios
+        )
+        self.assertIn(
+            "dmtp/selector/t1_conditioned_walk_accepted_length", result.ratios
+        )
+        self.assertIn(
+            "dmtp/selector/t1_conditioned_greedy_accepted_length", result.ratios
+        )
+        self.assertIn("dmtp/selector/loss", result.ratios)
+        self.assertIn("position_1/hard_label/unary_top1_accuracy", result.ratios)
+        self.assertIn("position_3/hard_label/unary_top1_accuracy", result.ratios)
+        self.assertNotIn("position_4/hard_label/unary_top1_accuracy", result.ratios)
+        for key in (
+            "dmtp/hard_label/t1_conditioned_walk_accepted_length",
+            "dmtp/selector/t1_conditioned_walk_accepted_length",
+        ):
+            num, den = result.ratios[key]
+            self.assertGreater(den.item(), 0.0, key)
+            self.assertGreaterEqual(num.item() / den.item(), 2.0, key)
 
     def test_dmtp_never_selects_anchor_zero_even_when_loss_mask_zero_is_one(self):
         draft = _dmtp_server_capture_draft()

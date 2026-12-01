@@ -22,6 +22,7 @@ def format_block_metrics(
     kl_weight=None,
     prefix="dflash",
     step_offset=1,
+    prediction_start=1,
 ):
     """Return ratio pairs and raw counts; normalization belongs to the trainer.
 
@@ -30,9 +31,10 @@ def format_block_metrics(
     hard labels. Each adds its own keys and is None otherwise.
     """
     ratio_metrics, sum_metrics = {}, {}
-    block_valid = (weight_mask[..., 1:] > 0.5).any(dim=-1)
+    block_valid = (weight_mask[..., prediction_start:] > 0.5).any(dim=-1)
     block_den = terms.block_den.detach()
     length_tag = "t1_conditioned_" if prefix == "dmtp" else ""
+    selector_prefix = "dmtp" if prefix == "dmtp" else "dflash2"
 
     def _with_step_offset(numerator):
         detached = numerator.detach()
@@ -49,13 +51,13 @@ def format_block_metrics(
         )
     )
     if has_selector:
-        ratio_metrics["dflash2/selector/walk_accepted_length"] = (
-            compute_walk_accepted_length_terms(
-                terms.selector_block_accepted,
-                anchor_positions,
-                block_valid,
-                step_offset=step_offset,
-            )
+        ratio_metrics[
+            f"{selector_prefix}/selector/{length_tag}walk_accepted_length"
+        ] = compute_walk_accepted_length_terms(
+            terms.selector_block_accepted,
+            anchor_positions,
+            block_valid,
+            step_offset=step_offset,
         )
     for name, numerators in (
         (f"{prefix}/hard_label/unary_top1_accuracy", terms.unary_correct_num),
@@ -63,7 +65,13 @@ def format_block_metrics(
         (f"{prefix}/hard_label/unary_top{top_k}_recall", terms.unary_topk_recall_num),
         (f"{prefix}/hard_label/unary_top{top_k}_mass", terms.unary_topk_mass_num),
     ):
-        add_ratio_family(ratio_metrics, name, numerators, terms.position_den)
+        add_ratio_family(
+            ratio_metrics,
+            name,
+            numerators,
+            terms.position_den,
+            start=prediction_start,
+        )
     ratio_metrics["target_probability"] = ratio_metrics[
         f"{prefix}/hard_label/unary_probability"
     ]
@@ -78,6 +86,7 @@ def format_block_metrics(
         f"{prefix}/objective/loss_weight_share",
         terms.loss_weight_num,
         terms.loss_weight_num.sum().expand_as(terms.loss_weight_num),
+        start=prediction_start,
     )
     ratio_metrics[
         f"{prefix}/hard_label/{length_tag}unary_top{top_k}_oracle_accepted_length"
@@ -99,6 +108,7 @@ def format_block_metrics(
         has_selector=has_selector,
         prefix=prefix,
         step_offset=step_offset,
+        prediction_start=prediction_start,
     )
     if has_teacher:
         ratio_metrics[f"{prefix}/teacher/{length_tag}unary_overlap_chain_length"] = (
@@ -119,44 +129,58 @@ def format_block_metrics(
                 terms.teacher_unary_topk_mass_num,
             ),
         ):
-            add_ratio_family(ratio_metrics, name, numerators, terms.position_den)
+            add_ratio_family(
+                ratio_metrics,
+                name,
+                numerators,
+                terms.position_den,
+                start=prediction_start,
+            )
     if has_selector:
         add_ratio_family(
             ratio_metrics,
-            "dflash2/selector/self_conditioned_marginal_accuracy",
+            f"{selector_prefix}/selector/self_conditioned_marginal_accuracy",
             terms.selector_greedy_correct_num,
             terms.position_den,
+            start=prediction_start,
         )
         add_ratio_family(
             ratio_metrics,
-            "dflash2/selector/teacher_forced_covered_accuracy",
+            f"{selector_prefix}/selector/teacher_forced_covered_accuracy",
             terms.selector_conditional_correct_num,
             terms.selector_covered_den,
+            start=prediction_start,
         )
-        ratio_metrics["dflash2/selector/greedy_accepted_length"] = (
-            terms.greedy_accepted_length_num.detach(),
-            terms.block_den.detach(),
+        ratio_metrics[
+            f"{selector_prefix}/selector/{length_tag}greedy_accepted_length"
+        ] = (
+            _with_step_offset(terms.greedy_accepted_length_num),
+            block_den,
         )
         if has_teacher:
             add_ratio_family(
                 ratio_metrics,
-                "dflash2/selector/self_conditioned_teacher_argmax_agreement",
+                f"{selector_prefix}/selector/self_conditioned_teacher_argmax_agreement",
                 terms.teacher_selector_greedy_agreement_num,
                 terms.position_den,
+                start=prediction_start,
             )
     if selector_alpha is not None:
         add_ratio_family(
             ratio_metrics,
-            "dflash2/selector/loss",
+            f"{selector_prefix}/selector/loss",
             terms.selector_ce_num,
             terms.selector_weight_den,
+            start=prediction_start,
         )
         weight = terms.selector_weight_den.sum().detach()
-        ratio_metrics["dflash2/objective/weighted_covered_accuracy"] = (
+        ratio_metrics[f"{selector_prefix}/objective/weighted_covered_accuracy"] = (
             terms.selector_weighted_correct_num.sum().detach(),
             weight,
         )
-        ratio_metrics["dflash2/selector/teacher_forced_covered_gold_probability"] = (
+        ratio_metrics[
+            f"{selector_prefix}/selector/teacher_forced_covered_gold_probability"
+        ] = (
             terms.selector_probability_num.sum().detach(),
             terms.selector_covered_den.sum().detach(),
         )

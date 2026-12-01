@@ -29,6 +29,7 @@ def block_diagnostics(
     selector_alpha=None,
     metric_prefix="dflash",
     walk_step=1,
+    prediction_start=1,
 ):
     """Build a deferred report; no projection occurs when diagnostics are disabled.
 
@@ -49,6 +50,7 @@ def block_diagnostics(
         teacher_metrics=teacher_metrics,
         metric_prefix=metric_prefix,
         walk_step=walk_step,
+        prediction_start=prediction_start,
     )
 
 
@@ -108,6 +110,7 @@ def collect_block_metrics(
     teacher_metrics=True,
     metric_prefix="dflash",
     walk_step=1,
+    prediction_start=1,
 ):
     """Project bounded chunks and return additive ratios/counts without changing loss."""
     units, size = predictions.mask.shape
@@ -142,6 +145,7 @@ def collect_block_metrics(
             target_ids=labels,
             weight_mask=mask,
             position_den=position_den,
+            prediction_start=prediction_start,
         )
         teacher_logits = (
             p.teacher.logits().unsqueeze(0)
@@ -155,6 +159,7 @@ def collect_block_metrics(
             aligned_target_hidden=teacher_logits,
             weight_mask=mask,
             position_den=position_den,
+            prediction_start=prediction_start,
         )
         chunk = reduce_dflash_metric_terms(
             unary=unary,
@@ -167,6 +172,7 @@ def collect_block_metrics(
             position_den=position_den,
             block_index=torch.arange(part.start, part.stop, device=hidden.device)[None],
             total_blocks=units,
+            prediction_start=prediction_start,
         )
         terms = (
             chunk
@@ -207,6 +213,7 @@ def collect_block_metrics(
         kl_weight=kl_weight,
         prefix=metric_prefix,
         step_offset=walk_step,
+        prediction_start=prediction_start,
     )
 
 

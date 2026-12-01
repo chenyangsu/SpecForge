@@ -12,6 +12,8 @@ def add_position_ratios(
     name: str,
     numerators: torch.Tensor,
     denominators: torch.Tensor,
+    *,
+    start: int = 1,
 ) -> None:
     """Add one ratio per predicted block position.
 
@@ -21,10 +23,11 @@ def add_position_ratios(
     """
 
     family = name.split("/", 1)[1]
-    for position in range(1, numerators.numel()):
+    for slot in range(start, numerators.numel()):
+        position = slot - start + 1
         metrics[f"position_{position}/{family}"] = (
-            numerators[position].detach(),
-            denominators[position].detach(),
+            numerators[slot].detach(),
+            denominators[slot].detach(),
         )
 
 
@@ -33,6 +36,8 @@ def add_ratio_family(
     name: str,
     numerators: torch.Tensor,
     denominators: torch.Tensor,
+    *,
+    start: int = 1,
 ) -> None:
     """Add the aggregate and each predicted-position ratio."""
 
@@ -40,15 +45,20 @@ def add_ratio_family(
         numerators.sum().detach(),
         denominators.sum().detach(),
     )
-    add_position_ratios(metrics, name, numerators, denominators)
+    add_position_ratios(metrics, name, numerators, denominators, start=start)
 
 
 def add_position_counts(
-    metrics: Dict[str, torch.Tensor], name: str, counts: torch.Tensor
+    metrics: Dict[str, torch.Tensor],
+    name: str,
+    counts: torch.Tensor,
+    *,
+    start: int = 1,
 ) -> None:
     family = name.split("/", 1)[1]
-    for position in range(1, counts.numel()):
-        metrics[f"position_{position}/{family}"] = counts[position].detach()
+    for slot in range(start, counts.numel()):
+        position = slot - start + 1
+        metrics[f"position_{position}/{family}"] = counts[slot].detach()
 
 
 def add_prefix_metrics(
@@ -60,17 +70,25 @@ def add_prefix_metrics(
     has_selector: bool,
     prefix: str = "dflash",
     step_offset: int = 1,
+    prediction_start: int = 1,
 ) -> None:
     """Expose survival and first-failure diagnostics with exact counts."""
     block_den = terms.block_den.detach()
     length_tag = "t1_conditioned_" if prefix == "dmtp" else ""
+    selector_prefix = "dmtp" if prefix == "dmtp" else "dflash2"
     base_len = block_den if step_offset == 1 else step_offset * block_den
     counts[f"{prefix}/hard_label/block_count"] = block_den
     add_position_counts(
-        counts, f"{prefix}/hard_label/supervised_count", terms.position_den
+        counts,
+        f"{prefix}/hard_label/supervised_count",
+        terms.position_den,
+        start=prediction_start,
     )
     add_position_counts(
-        counts, f"{prefix}/hard_label/valid_prefix_count", terms.prefix_eligible_num
+        counts,
+        f"{prefix}/hard_label/valid_prefix_count",
+        terms.prefix_eligible_num,
+        start=prediction_start,
     )
     ratios[f"{prefix}/hard_label/{length_tag}supervised_prefix_length"] = (
         base_len + terms.prefix_eligible_num.sum().detach(),
@@ -85,23 +103,32 @@ def add_prefix_metrics(
         f"{prefix}/hard_label/unary_top{top_k}_oracle",
     ]
     if has_selector:
-        paths.append("dflash2/selector/greedy")
+        paths.append(f"{selector_prefix}/selector/greedy")
     for index, path in enumerate(paths):
         reached = terms.prefix_reached_num[index]
         accepted = terms.prefix_accepted_num[index]
-        add_ratio_family(ratios, f"{path}_prefix_acceptance", accepted, reached)
+        add_ratio_family(
+            ratios,
+            f"{path}_prefix_acceptance",
+            accepted,
+            reached,
+            start=prediction_start,
+        )
         add_position_ratios(
             ratios,
             f"{path}_prefix_survival",
             accepted,
             block_den.expand_as(accepted),
+            start=prediction_start,
         )
         for suffix, values in (
             ("reached_count", reached),
             ("accepted_count", accepted),
             ("first_failure_count", reached - accepted),
         ):
-            add_position_counts(counts, f"{path}_{suffix}", values)
+            add_position_counts(
+                counts, f"{path}_{suffix}", values, start=prediction_start
+            )
 
     if has_selector:
         reached = terms.prefix_reached_num[2]
@@ -120,16 +147,22 @@ def add_prefix_metrics(
         ):
             add_ratio_family(
                 ratios,
-                f"dflash2/selector/greedy_prefix_{name}",
+                f"{selector_prefix}/selector/greedy_prefix_{name}",
                 numerator,
                 denominator,
+                start=prediction_start,
             )
         for name, values in (
             ("covered_count", covered),
             ("coverage_miss_count", reached - covered),
             ("ranking_error_count", covered - accepted),
         ):
-            add_position_counts(counts, f"dflash2/selector/greedy_{name}", values)
+            add_position_counts(
+                counts,
+                f"{selector_prefix}/selector/greedy_{name}",
+                values,
+                start=prediction_start,
+            )
 
 
 @torch.no_grad()
