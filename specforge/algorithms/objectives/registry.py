@@ -389,6 +389,8 @@ def build_objective_model(
         weighting=weighting,
     )
     name, entry, objective = resolved.name, resolved.registration, resolved.objective
+    if hasattr(objective, "validate_model"):
+        objective.validate_model(draft_model, loss=loss)
     # Before anything below changes the supplied draft (freezing).
     validate_anchor_sampling(name, entry.training, anchor_sampling, anchor_seed)
     if (

@@ -363,6 +363,30 @@ class CanonicalDMTPTest(unittest.TestCase):
             atol=0,
         )
 
+    def test_selector_options_and_loss_are_rejected_without_candidate_selector(self):
+        from specforge.algorithms.objectives import build_objective_model
+
+        model = build_draft_model(model_config())
+        self.assertIsNone(model.candidate_selector)
+
+        # Default loss=None and explicit zero selector coefficient stay valid.
+        build_objective_model(model)
+        build_objective_model(model, loss={"terms": {"selector": {"coefficient": 0.0}}})
+
+        for options in (
+            {"selector_warmup_steps": 2},
+            {"selector_ramp_ratio": 0.1},
+            {"selector_stop_gradient": True},
+        ):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(ValueError, "candidate_selector"):
+                    build_objective_model(model, options=options)
+
+        with self.assertRaisesRegex(ValueError, "candidate_selector"):
+            build_objective_model(
+                model, loss={"terms": {"selector": {"coefficient": 0.5}}}
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

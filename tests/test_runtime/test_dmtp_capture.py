@@ -611,6 +611,26 @@ class DMTPCapturePluginTest(unittest.TestCase):
         self.assertEqual(samples[0][0]["sample_id"], "ok")
         torch.testing.assert_close(samples[0][3], expected_ok)
 
+    def test_mtp_oom_and_programming_errors_are_not_swallowed(self):
+        for exc_cls in (torch.cuda.OutOfMemoryError, TypeError):
+            with self.subTest(exc=exc_cls.__name__):
+                runtime = _runtime()
+
+                def broken(ids, hidden):
+                    raise exc_cls("fatal failure")
+
+                runtime.mtp_capture = broken
+                spec = _spec("req")
+                spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+                batch = SimpleNamespace(reqs=[_req("req", 2, spec)])
+                with self.assertRaises(exc_cls):
+                    runtime.observer.after_forward(
+                        batch,
+                        _forward_batch([2]),
+                        _logits_output(2),
+                        can_run_graph=False,
+                    )
+
     def test_missing_mtp_capability_and_multimodal_fail_request(self):
         runtime = _runtime()
         spec = _spec("dmtp")
