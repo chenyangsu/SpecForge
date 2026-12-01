@@ -611,25 +611,42 @@ class DMTPCapturePluginTest(unittest.TestCase):
         self.assertEqual(samples[0][0]["sample_id"], "ok")
         torch.testing.assert_close(samples[0][3], expected_ok)
 
-    def test_mtp_oom_and_programming_errors_are_not_swallowed(self):
-        for exc_cls in (torch.cuda.OutOfMemoryError, TypeError):
-            with self.subTest(exc=exc_cls.__name__):
-                runtime = _runtime()
+    def test_mtp_oom_is_isolated_while_programming_errors_propagate(self):
+        runtime = _runtime()
 
-                def broken(ids, hidden):
-                    raise exc_cls("fatal failure")
+        def oom_on_first(ids, hidden):
+            if ids.numel() == 3:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            return hidden + 5
 
-                runtime.mtp_capture = broken
-                spec = _spec("req")
-                spec["features"]["mtp_hidden"] = "mtp_hidden_states"
-                batch = SimpleNamespace(reqs=[_req("req", 2, spec)])
-                with self.assertRaises(exc_cls):
-                    runtime.observer.after_forward(
-                        batch,
-                        _forward_batch([2]),
-                        _logits_output(2),
-                        can_run_graph=False,
-                    )
+        runtime.mtp_capture = oom_on_first
+        bad_spec = _spec("bad")
+        bad_spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+        ok_spec = _spec("ok")
+        ok_spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+        batch = SimpleNamespace(reqs=[_req("bad", 3, bad_spec), _req("ok", 2, ok_spec)])
+        with self.assertLogs("specforge_sglang_capture.capture", level="ERROR"):
+            output = runtime.observer.after_forward(
+                batch, _forward_batch([3, 2]), _logits_output(5), can_run_graph=False
+            )
+        output.copy_to_host(_host_copy).consume(batch, [])
+        self.assertIn("CUDA out of memory", runtime.results["bad"]["error"])
+        self.assertEqual(len(runtime.sink.submissions), 1)
+        self.assertEqual(runtime.sink.submissions[0][0][0][0]["sample_id"], "ok")
+
+        runtime_bug = _runtime()
+        runtime_bug.mtp_capture = lambda ids, hidden: (_ for _ in ()).throw(
+            TypeError("bug")
+        )
+        spec = _spec("req")
+        spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+        with self.assertRaises(TypeError):
+            runtime_bug.observer.after_forward(
+                SimpleNamespace(reqs=[_req("req", 2, spec)]),
+                _forward_batch([2]),
+                _logits_output(2),
+                can_run_graph=False,
+            )
 
     def test_missing_mtp_capability_and_multimodal_fail_request(self):
         runtime = _runtime()

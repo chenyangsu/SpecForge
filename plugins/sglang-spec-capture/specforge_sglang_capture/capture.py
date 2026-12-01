@@ -223,8 +223,6 @@ class CaptureObserver:
                     )
                     mtp_hidden[rows] = self.runtime.mtp_capture(ids, last_hidden[rows])
                 except (ValueError, RuntimeError) as exc:
-                    if isinstance(exc, torch.cuda.OutOfMemoryError):
-                        raise
                     logger.exception("mtp_hidden capture failed for %s", item.rid)
                     failed[item.rid] = f"mtp_hidden capture failed: {exc}"
             if failed:
