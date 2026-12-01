@@ -112,7 +112,7 @@ def resolve_checkpoint_path(source, *, cache_dir=None, config_only=False):
     return path
 
 
-def resolve_directory(source, *, cache_dir=None, config_only=False):
+def resolve_directory(source, *, cache_dir=None, revision=None, config_only=False):
     path = Path(str(source).removeprefix("file://")).expanduser()
     if path.exists():
         return path
@@ -124,6 +124,7 @@ def resolve_directory(source, *, cache_dir=None, config_only=False):
         snapshot_download(
             str(source),
             cache_dir=cache_dir,
+            revision=revision,
             allow_patterns=(
                 ["config.json"]
                 if config_only

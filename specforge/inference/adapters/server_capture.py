@@ -243,12 +243,15 @@ class SGLangServerCaptureAdapter:
         #: ``auto`` until the first request reads the server's backend.
         self.server_capture = server_capture
         self.server_info_fn = server_info_fn or _get_server_info
+        self._mtp_verified = self.schema.mtp_hidden_feature is None
         self._server_capture_lock = threading.Lock()
         self._healthy = True
 
     def _resolve_server_capture(self) -> str:
         with self._server_capture_lock:
-            if self.server_capture == "auto":
+            needs_backend = self.server_capture == "auto"
+            needs_mtp = not self._mtp_verified
+            if needs_backend or needs_mtp:
                 try:
                     info = self.server_info_fn(
                         f"{self.base_url}/server_info", _SERVER_INFO_TIMEOUT_S
@@ -260,10 +263,12 @@ class SGLangServerCaptureAdapter:
                         f"cannot read {self.base_url}/server_info to detect its "
                         f"spec-capture backend: {exc}"
                     ) from exc
-                self.server_capture = detect_server_capture(
-                    info, server_url=self.base_url
+                resolved = (
+                    detect_server_capture(info, server_url=self.base_url)
+                    if needs_backend
+                    else self.server_capture
                 )
-                if self.schema.mtp_hidden_feature is not None:
+                if needs_mtp:
                     states = info.get("internal_states") or []
                     if not any(
                         isinstance(state, Mapping)
@@ -272,14 +277,17 @@ class SGLangServerCaptureAdapter:
                     ):
                         raise RuntimeError(
                             f"{self.base_url} does not advertise mtp_hidden capture "
-                            "in /server_info; set SPECFORGE_MTP_MODEL_PATH on the "
+                            "in /server_info; set SPECFORGE_SPEC_CAPTURE_MTP=1 on the "
                             "capture server"
                         )
-                logger.info(
-                    "%s runs spec capture via the %s",
-                    self.base_url,
-                    self.server_capture,
-                )
+                self.server_capture = resolved
+                self._mtp_verified = True
+                if needs_backend:
+                    logger.info(
+                        "%s runs spec capture via the %s",
+                        self.base_url,
+                        self.server_capture,
+                    )
             return self.server_capture
 
     # -- request construction -------------------------------------------------

@@ -1,7 +1,7 @@
 """Shared target table resolution for draft bindings and teacher projection."""
 
 from .tensors import TensorStore
-from .weight_plan import _validate_unquantized
+from .weight_plan import validate_unquantized
 
 _TARGET_KEYS = {
     "embed_tokens": (
@@ -68,7 +68,7 @@ def resolve_target_tensor(store, config, name):
             f"found {found}"
         )
     ref = refs[found[0]]
-    _validate_unquantized(name, ref)
+    validate_unquantized(name, ref)
     return ref
 
 

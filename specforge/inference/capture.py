@@ -153,15 +153,16 @@ def _verify_capture_shapes(
                 f"[{sample_id}] mtp feature {mtp_feature_name!r} shape {shape} "
                 "must be [1, sequence, hidden_size]"
             )
-        expected_mtp = (
-            capture.mtp_hidden_size
-            if capture.mtp_hidden_size is not None
-            else capture.target_hidden_size
-        )
-        dim = int(shape[-1])
-        if dim != expected_mtp:
+        if capture.mtp_hidden_size is None:
             raise CaptureMismatchError(
-                f"[{sample_id}] mtp last-dim {dim} != expected {expected_mtp}"
+                f"[{sample_id}] mtp feature {mtp_feature_name!r} captured without "
+                "capture.mtp_hidden_size configured"
+            )
+        dim = int(shape[-1])
+        if dim != capture.mtp_hidden_size:
+            raise CaptureMismatchError(
+                f"[{sample_id}] mtp last-dim {dim} != expected "
+                f"{capture.mtp_hidden_size}"
             )
 
 

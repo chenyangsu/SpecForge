@@ -58,27 +58,31 @@ def add_prefix_metrics(
     top_k: int,
     *,
     has_selector: bool,
+    prefix: str = "dflash",
+    step_offset: int = 1,
 ) -> None:
     """Expose survival and first-failure diagnostics with exact counts."""
     block_den = terms.block_den.detach()
-    counts["dflash/hard_label/block_count"] = block_den
+    length_tag = "t1_conditioned_" if prefix == "dmtp" else ""
+    base_len = block_den if step_offset == 1 else step_offset * block_den
+    counts[f"{prefix}/hard_label/block_count"] = block_den
     add_position_counts(
-        counts, "dflash/hard_label/supervised_count", terms.position_den
+        counts, f"{prefix}/hard_label/supervised_count", terms.position_den
     )
     add_position_counts(
-        counts, "dflash/hard_label/valid_prefix_count", terms.prefix_eligible_num
+        counts, f"{prefix}/hard_label/valid_prefix_count", terms.prefix_eligible_num
     )
-    ratios["dflash/hard_label/supervised_prefix_length"] = (
-        block_den + terms.prefix_eligible_num.sum().detach(),
+    ratios[f"{prefix}/hard_label/{length_tag}supervised_prefix_length"] = (
+        base_len + terms.prefix_eligible_num.sum().detach(),
         block_den,
     )
-    ratios["dflash/hard_label/unary_greedy_accepted_length"] = (
-        block_den + terms.prefix_accepted_num[0].sum().detach(),
+    ratios[f"{prefix}/hard_label/{length_tag}unary_greedy_accepted_length"] = (
+        base_len + terms.prefix_accepted_num[0].sum().detach(),
         block_den,
     )
     paths = [
-        "dflash/hard_label/unary_greedy",
-        f"dflash/hard_label/unary_top{top_k}_oracle",
+        f"{prefix}/hard_label/unary_greedy",
+        f"{prefix}/hard_label/unary_top{top_k}_oracle",
     ]
     if has_selector:
         paths.append("dflash2/selector/greedy")
@@ -150,6 +154,8 @@ def compute_walk_accepted_length_terms(
     accepted: torch.Tensor,
     anchor_positions: torch.Tensor,
     valid: torch.Tensor,
+    *,
+    step_offset: int = 1,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Sum accepted lengths and visits along sorted, possibly sparse anchors."""
     accepted_total = 0.0
@@ -163,9 +169,9 @@ def compute_walk_accepted_length_terms(
         resume_at = 0
         for position, count, is_valid in zip(positions, counts, valid_blocks):
             if is_valid and position >= resume_at:
-                accepted_total += count + 1
+                accepted_total += count + step_offset
                 visited_count += 1
-                resume_at = position + count + 1
+                resume_at = position + count + step_offset
     return accepted.new_tensor((accepted_total, visited_count)).unbind()
 
 

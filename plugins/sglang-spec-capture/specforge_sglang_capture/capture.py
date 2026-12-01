@@ -62,8 +62,10 @@ logger = logging.getLogger(__name__)
 SPEC_CAPTURE_KEY = "spec_capture"
 #: Bound on scheduler batches whose rows the sink still holds.
 MAX_PENDING_BATCHES_ENV = "SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES"
-#: Optional target checkpoint path enabling frozen native MTP feature capture.
-MTP_MODEL_PATH_ENV = "SPECFORGE_MTP_MODEL_PATH"
+#: Boolean switch (``1``) enabling frozen native MTP feature capture.
+MTP_ENABLE_ENV = "SPECFORGE_SPEC_CAPTURE_MTP"
+#: Attention backend for frozen native MTP capture (``auto``, ``fa``, or ``sdpa``).
+MTP_ATTENTION_BACKEND_ENV = "SPECFORGE_MTP_ATTENTION_BACKEND"
 
 _UNPARSED = object()
 
@@ -189,12 +191,12 @@ class CaptureObserver:
                             f"the server did not capture {missing}; launch with "
                             "--enable-return-aux-hidden-states and "
                             "--return-hidden-states-mode full; mtp_hidden additionally "
-                            f"requires {MTP_MODEL_PATH_ENV}"
+                            f"requires {MTP_ENABLE_ENV}=1"
                         ),
                     )
                 elif (
                     ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
-                    and getattr(reqs[item.rid], "multimodal_inputs", None) is not None
+                    and reqs[item.rid].multimodal_inputs is not None
                 ):
                     item = dataclasses.replace(
                         item, error="mtp_hidden capture supports text-only requests"
@@ -209,13 +211,29 @@ class CaptureObserver:
         ]
         if requested:
             mtp_hidden = torch.zeros_like(last_hidden)
+            failed: Dict[str, str] = {}
             for item in requested:
                 req = reqs[item.rid]
-                ids = torch.tensor(
-                    req.origin_input_ids, device=last_hidden.device, dtype=torch.long
-                )
                 rows = slice(item.start, item.start + item.length)
-                mtp_hidden[rows] = self.runtime.mtp_capture(ids, last_hidden[rows])
+                try:
+                    ids = torch.tensor(
+                        req.origin_input_ids,
+                        device=last_hidden.device,
+                        dtype=torch.long,
+                    )
+                    mtp_hidden[rows] = self.runtime.mtp_capture(ids, last_hidden[rows])
+                except Exception as exc:
+                    logger.exception("mtp_hidden capture failed for %s", item.rid)
+                    failed[item.rid] = f"mtp_hidden capture failed: {exc}"
+            if failed:
+                checked = [
+                    (
+                        dataclasses.replace(item, error=failed[item.rid])
+                        if item.rid in failed
+                        else item
+                    )
+                    for item in checked
+                ]
         return CaptureDeviceOutput.from_rows(
             self.runtime, checked, aux, last_hidden, mtp_hidden, copy=can_run_graph
         )
@@ -345,23 +363,14 @@ class CaptureHostOutput:
                 # Not held: the error result streams with this batch.
                 self.runtime.results[req.rid] = error_result(item.spec, error)
                 continue
-            if self.mtp_hidden is None:
-                samples.append(
-                    (
-                        item.spec,
-                        self._rows(self.aux, item),
-                        self._rows(self.last_hidden, item),
-                    )
+            samples.append(
+                (
+                    item.spec,
+                    self._rows(self.aux, item),
+                    self._rows(self.last_hidden, item),
+                    self._rows(self.mtp_hidden, item),
                 )
-            else:
-                samples.append(
-                    (
-                        item.spec,
-                        self._rows(self.aux, item),
-                        self._rows(self.last_hidden, item),
-                        self._rows(self.mtp_hidden, item),
-                    )
-                )
+            )
             held.append(req)
         if not samples:
             return
@@ -499,6 +508,8 @@ class CaptureRuntime:
         # rid -> result dict, read by the streamer when the request streams.
         self.results: Dict[str, Dict[str, Any]] = {}
         self.pending = PendingCaptures(self, max_pending_batches)
+        self.mtp_hidden_enabled = False
+        self.mtp_attention_backend: Optional[str] = None
         self.mtp_capture = None
         self.observer = CaptureObserver(self)
 
@@ -553,24 +564,22 @@ def install(scheduler) -> CaptureRuntime:
     )
     method = features.aux_hidden_state_capture
     runtime.capture_method = str(getattr(method, "name", method)).lower()
-    mtp_model_path = os.environ.get(MTP_MODEL_PATH_ENV)
-    if mtp_model_path:
-        target_path = model_runner.model_config.model_path
-        if mtp_model_path != target_path and os.path.realpath(
-            mtp_model_path
-        ) != os.path.realpath(target_path):
-            raise RuntimeError(
-                f"{MTP_MODEL_PATH_ENV}={mtp_model_path!r} must match the server's "
-                f"--model-path {target_path!r}"
-            )
+    if os.environ.get(MTP_ENABLE_ENV) == "1":
+        runtime.mtp_hidden_enabled = True
         if runtime.is_writer:
             from specforge.inference.mtp_capture import FrozenMTPCapture
 
+            backend = os.environ.get(MTP_ATTENTION_BACKEND_ENV, "auto")
             runtime.mtp_capture = FrozenMTPCapture.from_pretrained(
-                mtp_model_path,
+                model_runner.model_config.model_path,
                 device=model_runner.device,
                 dtype=model_runner.dtype,
+                cache_dir=scheduler.server_args.download_dir,
+                revision=model_runner.model_config.revision,
+                backend=backend,
             )
+            runtime.mtp_capture.warmup()
+            runtime.mtp_attention_backend = runtime.mtp_capture.backend
     model_runner.forward_observer = runtime.observer
     scheduler.output_streamer.spec_capture_results = runtime.results
     scheduler._specforge_capture_runtime = runtime

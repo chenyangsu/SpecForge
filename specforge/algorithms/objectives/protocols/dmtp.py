@@ -21,6 +21,7 @@ from .dflash import COMMON_MODULES
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
+        min_anchor=1,
         capture_method="dflash",
         minimum_loss_tokens=2,
         loss_mask_filter=has_consecutive_supervised_tokens,
@@ -69,6 +70,7 @@ class DMTPObjective:
             input_offset=1,
             label_offset=1,
             context_offset=spec.context_end_offset,
+            min_anchor=1,
         )
         mtp = gather(
             batch["mtp_hidden_states"],
@@ -105,6 +107,8 @@ class DMTPObjective:
                 chunk_size=chunk_size,
                 teacher_metrics=self.teacher_metrics,
                 top_k=self.metric_top_k,
+                metric_prefix="dmtp",
+                walk_step=2,
             ),
             chunk_size=chunk_size,
         )

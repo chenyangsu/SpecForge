@@ -311,14 +311,14 @@ def build_capture_client(args, model_config, plan):
         if isinstance(text_config, dict)
         else text_config.hidden_size
     )
-    from specforge.config.draft.architecture import DMTPSpec
-
-    spec_config = plan.draft_config.spec_config
-    mtp_hidden_size = (
-        spec_config.mtp_features.hidden_size
-        if isinstance(spec_config, DMTPSpec)
-        else None
-    )
+    mtp_hidden_size = None
+    if plan.layout.mtp_hidden_feature is not None:
+        mtp_hidden_size = int(plan.draft_config.spec_config.mtp_features.hidden_size)
+        if mtp_hidden_size != int(hidden_size):
+            raise ValueError(
+                f"offline capture requires mtp_features.hidden_size ({mtp_hidden_size}) "
+                f"to match target hidden_size ({int(hidden_size)})"
+            )
     return OfflineCaptureClient(
         args.server_urls,
         target_model_path=args.target_model_path,

@@ -179,6 +179,8 @@ with RDMA NICs. Without it, Mooncake installs its RDMA transport instead.
 | Variable | Meaning |
 |---|---|
 | `SPECFORGE_SPEC_CAPTURE=1` | Enable the plugin (otherwise it does nothing). |
+| `SPECFORGE_SPEC_CAPTURE_MTP=1` | Enable frozen native Qwen3.5/3.6 MTP feature capture (`mtp_hidden`) on the writer rank using the server's `--model-path`, `--download-dir`, and `--revision`. Requires SpecForge installed (`pip install --no-deps -e .`) in the server environment. |
+| `SPECFORGE_MTP_ATTENTION_BACKEND` | Attention backend for frozen MTP capture: `auto` (default, uses `fa` when `flash_attn` imports cleanly on CUDA fp16/bf16, else `sdpa`), `fa`, or `sdpa`. |
 | `SGLANG_SPEC_CAPTURE_GPU_PUT` | `1`: publish device tensors (needs RDMA). `0`: publish from pinned host memory. Unset: device on RDMA+CUDA or NVLink, host otherwise. |
 | `SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES` | Scheduler batches the writer may hold (default 2). |
 | `SGLANG_SPEC_CAPTURE_TIMING=1` | Log per-batch publish timings. |

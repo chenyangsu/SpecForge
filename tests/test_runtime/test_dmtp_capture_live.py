@@ -60,14 +60,14 @@ class DMTPLiveTest(unittest.TestCase):
         from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
 
         model_path = os.environ["SPECFORGE_DMTP_MODEL"]
-        work = Path(tempfile.mkdtemp(prefix="dmtp-live-"))
+        work = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="dmtp-live-")))
         rpc, metadata, metrics, port = [free_port() for _ in range(4)]
         env = dict(
             os.environ,
             CUDA_VISIBLE_DEVICES=os.environ.get("SPECFORGE_DMTP_SERVER_GPU", "1"),
             SGLANG_PLUGINS="specforge_spec_capture",
             SPECFORGE_SPEC_CAPTURE="1",
-            SPECFORGE_MTP_MODEL_PATH=model_path,
+            SPECFORGE_SPEC_CAPTURE_MTP="1",
             SGLANG_SPEC_CAPTURE_GPU_PUT="0",
             SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND="python",
             MOONCAKE_MASTER_SERVER_ADDR=f"127.0.0.1:{rpc}",

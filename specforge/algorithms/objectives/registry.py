@@ -78,12 +78,21 @@ class TrainingRequirements:
     #: Uniform numbers the objective draws per anchor besides the anchors
     #: (DSpine's replacement draw); a host draw provides them with the anchors.
     draws_per_anchor: int = 0
+    #: Earliest sequence index eligible as a block anchor (1 for DMTP so row 0
+    #: zero padding is never selected even when loss_mask[0] == 1).
+    min_anchor: int = 0
 
     def __post_init__(self):
         if self.reduction not in ("window", "microbatch"):
             raise ValueError(f"unknown reduction: {self.reduction!r}")
         if self.draws_per_anchor and not self.samples_anchors:
             raise ValueError("draws_per_anchor needs an objective that samples anchors")
+        if self.min_anchor < 0:
+            raise ValueError(
+                f"min_anchor must be non-negative, got {self.min_anchor!r}"
+            )
+        if self.min_anchor and not self.samples_anchors:
+            raise ValueError("min_anchor needs an objective that samples anchors")
         if len(set(self.after_step_statistics)) != len(self.after_step_statistics):
             raise ValueError(
                 f"duplicate after_step_statistics: {self.after_step_statistics!r}"

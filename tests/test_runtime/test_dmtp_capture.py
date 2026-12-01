@@ -3,28 +3,45 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import tempfile
+import types
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from scripts.prepare_hidden_states import HiddenStatesGenerator
 from specforge.algorithms.common.providers import OfflineCaptureLayout
+from specforge.algorithms.metrics.blocks import compute_walk_accepted_length_terms
 from specforge.algorithms.objectives import build_objective_model
+from specforge.algorithms.objectives.inputs import (
+    host_anchor_inputs,
+    prepare_anchor_capacity,
+    prepare_blocks,
+)
 from specforge.application.composition import resolve_run
+from specforge.checkpoint.formats.native.models.qwen3_5 import build_native_mtp_config
+from specforge.config.draft.architecture.dmtp import MTPFeatureSpec
 from specforge.inference.adapters.server_capture import (
     ServerCaptureFailure,
     ServerCaptureSchema,
     SGLangServerCaptureAdapter,
 )
 from specforge.inference.capture import CaptureConfig
-from specforge.inference.mtp_capture import FrozenMTPCapture, build_native_mtp_config
-from specforge.modeling.draft.models import build_draft_model
+from specforge.inference.mtp_capture import (
+    FrozenMTPCapture,
+    _select_backend,
+    _source_key_for_mtp_param,
+)
+from specforge.modeling.draft.hf_config import SpecForgeDraftConfig
+from specforge.modeling.draft.models import MTPDraftModel, build_draft_model
 from specforge.offline_capture import OfflineCaptureClient
 from specforge.runtime.contracts import PromptTask
 from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
@@ -46,26 +63,48 @@ sys.path.insert(
 from specforge_sglang_capture.sink import SpecCaptureSink
 
 
+def _dmtp_server_capture_draft():
+    """DMTP draft whose mtp_features width matches target_directory's hidden_size=32."""
+    draft = dmtp_model_config()
+    return replace(
+        draft,
+        spec_config=replace(
+            draft.spec_config,
+            mtp_features=MTPFeatureSpec(
+                hidden_size=draft.spec_config.target_features.hidden_size
+            ),
+        ),
+    )
+
+
 def _write_synthetic_qwen35_checkpoint(
-    root: Path, *, rope_parameters: dict | None = None
-) -> dict:
-    """Create a tiny valid dense Qwen3.5/3.6 native MTP safetensors checkpoint."""
+    root: Path,
+    *,
+    rope_parameters: dict | None = None,
+    attn_output_gate: bool = True,
+    seed: int = 0,
+    extra_tensors: dict[str, torch.Tensor] | None = None,
+) -> tuple[dict, dict[str, torch.Tensor]]:
+    """Create a tiny dense Qwen3.5/3.6 native MTP checkpoint with non-zero weights."""
     hidden = 32
     vocab = 64
+    intermediate = 64
+    num_heads = 4
+    num_kv_heads = 2
+    head_dim = 8
     text_cfg = {
         "model_type": "qwen3_5_text",
         "hidden_size": hidden,
         "vocab_size": vocab,
-        "intermediate_size": 64,
+        "intermediate_size": intermediate,
         "hidden_act": "silu",
         "rms_norm_eps": 1e-6,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "head_dim": 8,
+        "num_attention_heads": num_heads,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
         "max_position_embeddings": 128,
-        "attn_output_gate": True,
+        "attn_output_gate": attn_output_gate,
         "attention_dropout": 0.0,
-        "is_causal": True,
         "mtp_num_hidden_layers": 1,
         "rope_parameters": rope_parameters
         or {
@@ -79,79 +118,326 @@ def _write_synthetic_qwen35_checkpoint(
     raw_cfg = {"model_type": "qwen3_5", "text_config": text_cfg}
     (root / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
 
-    # Build a canonical MTPDraftModel to materialize exact parameter shapes, then
-    # export them under Qwen3.5's native checkpoint tensor names.
-    torch.manual_seed(0)
-    draft_cfg = build_native_mtp_config(raw_cfg)
-    model = build_draft_model(draft_cfg, backend="sdpa", dtype=torch.float32)
+    gen = torch.Generator().manual_seed(seed)
+
+    def rand(*shape):
+        return torch.randn(shape, generator=gen, dtype=torch.float32) * 0.25
+
+    q_out = num_heads * head_dim * (2 if attn_output_gate else 1)
+    kv_out = num_kv_heads * head_dim
     tensors = {
-        "model.language_model.embed_tokens.weight": torch.randn(
-            vocab, hidden, dtype=torch.float32
-        )
+        "model.language_model.embed_tokens.weight": rand(vocab, hidden),
+        "mtp.pre_fc_norm_embedding.weight": rand(hidden),
+        "mtp.pre_fc_norm_hidden.weight": rand(hidden),
+        "mtp.fc.weight": rand(hidden, 2 * hidden),
+        "mtp.layers.0.input_layernorm.weight": rand(hidden),
+        "mtp.layers.0.self_attn.q_proj.weight": rand(q_out, hidden),
+        "mtp.layers.0.self_attn.k_proj.weight": rand(kv_out, hidden),
+        "mtp.layers.0.self_attn.v_proj.weight": rand(kv_out, hidden),
+        "mtp.layers.0.self_attn.o_proj.weight": rand(hidden, num_heads * head_dim),
+        "mtp.layers.0.self_attn.q_norm.weight": rand(head_dim),
+        "mtp.layers.0.self_attn.k_norm.weight": rand(head_dim),
+        "mtp.layers.0.post_attention_layernorm.weight": rand(hidden),
+        "mtp.layers.0.mlp.gate_proj.weight": rand(intermediate, hidden),
+        "mtp.layers.0.mlp.up_proj.weight": rand(intermediate, hidden),
+        "mtp.layers.0.mlp.down_proj.weight": rand(hidden, intermediate),
+        "mtp.norm.weight": rand(hidden),
     }
-    for name, param in model.state_dict().items():
-        if name.startswith("backbone.layers."):
-            tensors["mtp.layers." + name[len("backbone.layers.") :]] = (
-                param.detach().clone()
-            )
-        elif name.startswith("backbone.final_norm."):
-            tensors["mtp.norm." + name[len("backbone.final_norm.") :]] = (
-                param.detach().clone()
-            )
-        elif name.startswith("fusion."):
-            tensors["mtp." + name[len("fusion.") :]] = param.detach().clone()
-        else:
-            raise AssertionError(f"unexpected parameter {name}")
+    if extra_tensors:
+        tensors.update(extra_tensors)
     save_file(tensors, str(root / "model.safetensors"))
-    return raw_cfg
+    return raw_cfg, tensors
+
+
+def _rmsnorm_plus_one(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    x_fp32 = x.float()
+    rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return x_fp32 * rms * (1.0 + weight.float())
+
+
+def _apply_half_split_rope(
+    x: torch.Tensor, positions: torch.Tensor, *, theta: float, partial_factor: float
+) -> torch.Tensor:
+    """Independent half-split (NeoX) partial RoPE in float32 for text positions."""
+    head_dim = x.shape[-1]
+    rot_dim = int(head_dim * partial_factor)
+    inv_freq = 1.0 / (
+        theta ** (torch.arange(0, rot_dim, 2, dtype=torch.float32) / rot_dim)
+    )
+    freqs = torch.outer(positions.float(), inv_freq)
+    emb = torch.cat((freqs, freqs), dim=-1)
+    cos = emb.cos()[None, :, :]  # [1, L, rot_dim]
+    sin = emb.sin()[None, :, :]
+    x_rot, x_pass = x[..., :rot_dim], x[..., rot_dim:]
+    half = rot_dim // 2
+    rotated = torch.cat((-x_rot[..., half:], x_rot[..., :half]), dim=-1)
+    return torch.cat((x_rot * cos + rotated * sin, x_pass), dim=-1)
+
+
+def _reference_qwen35_mtp(
+    tensors: dict[str, torch.Tensor],
+    raw_cfg: dict,
+    input_ids: torch.Tensor,
+    target_hidden: torch.Tensor,
+) -> torch.Tensor:
+    """Independent fp32 reference for shifted Qwen3.5/3.6 native MTP capture."""
+    text = raw_cfg["text_config"]
+    hidden_size = int(text["hidden_size"])
+    eps = float(text["rms_norm_eps"])
+    num_heads = int(text["num_attention_heads"])
+    num_kv_heads = int(text["num_key_value_heads"])
+    head_dim = int(text["head_dim"])
+    gated = bool(text["attn_output_gate"])
+    rope = text["rope_parameters"]
+    theta = float(rope["rope_theta"])
+    partial = float(rope["partial_rotary_factor"])
+
+    seq_len = len(input_ids)
+    out = torch.zeros((seq_len, hidden_size), dtype=torch.float32)
+    if seq_len <= 1:
+        return out
+
+    # Shifted inputs: row a consumes token a, target_hidden[a - 1], position a - 1.
+    shifted_len = seq_len - 1
+    emb = F.embedding(
+        input_ids[1:].long(),
+        tensors["model.language_model.embed_tokens.weight"].float(),
+    )
+    hid = target_hidden[:-1].float()
+    norm_emb = _rmsnorm_plus_one(emb, tensors["mtp.pre_fc_norm_embedding.weight"], eps)
+    norm_hid = _rmsnorm_plus_one(hid, tensors["mtp.pre_fc_norm_hidden.weight"], eps)
+    h = F.linear(
+        torch.cat((norm_emb, norm_hid), dim=-1), tensors["mtp.fc.weight"].float()
+    )
+
+    # Attention sublayer
+    residual = h
+    x = _rmsnorm_plus_one(h, tensors["mtp.layers.0.input_layernorm.weight"], eps)
+    q_all = F.linear(x, tensors["mtp.layers.0.self_attn.q_proj.weight"].float())
+    q_all = q_all.view(shifted_len, num_heads, head_dim * (2 if gated else 1))
+    if gated:
+        q, gate = q_all.chunk(2, dim=-1)
+        gate = gate.reshape(shifted_len, num_heads * head_dim)
+    else:
+        q, gate = q_all, None
+    q = q.transpose(0, 1)  # [H, L, D]
+    k = (
+        F.linear(x, tensors["mtp.layers.0.self_attn.k_proj.weight"].float())
+        .view(shifted_len, num_kv_heads, head_dim)
+        .transpose(0, 1)
+    )
+    v = (
+        F.linear(x, tensors["mtp.layers.0.self_attn.v_proj.weight"].float())
+        .view(shifted_len, num_kv_heads, head_dim)
+        .transpose(0, 1)
+    )
+    q = _rmsnorm_plus_one(q, tensors["mtp.layers.0.self_attn.q_norm.weight"], eps)
+    k = _rmsnorm_plus_one(k, tensors["mtp.layers.0.self_attn.k_norm.weight"], eps)
+    positions = torch.arange(shifted_len, dtype=torch.long)
+    q = _apply_half_split_rope(q, positions, theta=theta, partial_factor=partial)
+    k = _apply_half_split_rope(k, positions, theta=theta, partial_factor=partial)
+    repeat = num_heads // num_kv_heads
+    k = k.repeat_interleave(repeat, dim=0)
+    v = v.repeat_interleave(repeat, dim=0)
+    scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(head_dim)
+    causal = torch.triu(torch.ones((shifted_len, shifted_len), dtype=torch.bool), 1)
+    scores = scores.masked_fill(causal[None], float("-inf"))
+    attn = torch.matmul(F.softmax(scores, dim=-1), v)
+    attn = attn.transpose(0, 1).reshape(shifted_len, num_heads * head_dim)
+    if gate is not None:
+        attn = attn * torch.sigmoid(gate)
+    h = residual + F.linear(
+        attn, tensors["mtp.layers.0.self_attn.o_proj.weight"].float()
+    )
+
+    # MLP sublayer
+    residual = h
+    x = _rmsnorm_plus_one(
+        h, tensors["mtp.layers.0.post_attention_layernorm.weight"], eps
+    )
+    gate_act = F.silu(F.linear(x, tensors["mtp.layers.0.mlp.gate_proj.weight"].float()))
+    up_act = F.linear(x, tensors["mtp.layers.0.mlp.up_proj.weight"].float())
+    h = residual + F.linear(
+        gate_act * up_act, tensors["mtp.layers.0.mlp.down_proj.weight"].float()
+    )
+
+    out[1:] = _rmsnorm_plus_one(h, tensors["mtp.norm.weight"], eps)
+    return out
 
 
 class FrozenMTPCaptureTest(unittest.TestCase):
-    def test_loads_mrope_and_default_rope_and_preserves_causal_prefix(self):
-        for rope in (
-            None,
+    def test_matches_independent_fp32_reference_across_gates_and_ropes(self):
+        rope_cases = (
+            {
+                "rope_type": "mrope",
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 1.0,
+                "mrope_section": [2, 1, 1],
+                "mrope_interleaved": True,
+            },
+            {
+                "rope_type": "mrope",
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.5,
+                "mrope_section": [1, 1, 0],
+                "mrope_interleaved": False,
+            },
             {
                 "rope_type": "default",
                 "rope_theta": 10000.0,
                 "partial_rotary_factor": 0.5,
             },
-        ):
-            with self.subTest(rope=rope), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                _write_synthetic_qwen35_checkpoint(root, rope_parameters=rope)
-                capture = FrozenMTPCapture.from_pretrained(
+        )
+        for attn_output_gate in (True, False):
+            for rope in rope_cases:
+                with (
+                    self.subTest(gate=attn_output_gate, rope=rope["rope_type"]),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    root = Path(tmp)
+                    raw_cfg, tensors = _write_synthetic_qwen35_checkpoint(
+                        root,
+                        rope_parameters=rope,
+                        attn_output_gate=attn_output_gate,
+                        seed=13,
+                    )
+                    capture = FrozenMTPCapture.from_pretrained(
+                        root, device="cpu", dtype=torch.float32
+                    )
+                    self.assertIsNone(capture.model.lm_head)
+                    self.assertEqual(capture.backend, "sdpa")
+                    capture.warmup()
+                    ids = torch.tensor([3, 7, 11, 15, 19, 23], dtype=torch.long)
+                    hidden = torch.randn(len(ids), 32, dtype=torch.float32)
+                    expected = _reference_qwen35_mtp(tensors, raw_cfg, ids, hidden)
+                    actual = capture(ids, hidden)
+                    self.assertTrue(torch.equal(actual[0], torch.zeros(32)))
+                    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+                    # Causal invariance: prefix of length n must match actual[n - 1].
+                    for n in (2, 4, len(ids)):
+                        prefix = capture(ids[:n], hidden[:n])
+                        torch.testing.assert_close(
+                            prefix[-1], actual[n - 1], atol=1e-5, rtol=1e-5
+                        )
+                    self.assertTrue(
+                        torch.equal(capture(ids[:1], hidden[:1]), torch.zeros(1, 32))
+                    )
+
+    def test_reference_catches_alignment_and_weight_mapping_mutations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_cfg, tensors = _write_synthetic_qwen35_checkpoint(root, seed=21)
+            capture = FrozenMTPCapture.from_pretrained(
+                root, device="cpu", dtype=torch.float32
+            )
+            ids = torch.tensor([2, 9, 17, 25, 33, 41], dtype=torch.long)
+            hidden = torch.randn(len(ids), 32, dtype=torch.float32)
+            reference = _reference_qwen35_mtp(tensors, raw_cfg, ids, hidden)
+            torch.testing.assert_close(
+                capture(ids, hidden), reference, atol=1e-5, rtol=1e-5
+            )
+
+            # Mutated token alignment (ids[a - 1] instead of ids[a]) fails loudly.
+            bad_token_shift = torch.cat((ids[:1], ids[:-1]))
+            self.assertGreater(
+                (capture(bad_token_shift, hidden) - reference).abs().max().item(), 1e-2
+            )
+            # Mutated hidden alignment (hidden[a] instead of hidden[a - 1]) fails loudly.
+            bad_hidden_shift = torch.cat((hidden[1:], hidden[-1:]))
+            self.assertGreater(
+                (capture(ids, bad_hidden_shift) - reference).abs().max().item(), 1e-2
+            )
+
+            # Swapping any semantically paired native weights breaks agreement.
+            swaps = (
+                ("mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight"),
+                (
+                    "mtp.layers.0.mlp.gate_proj.weight",
+                    "mtp.layers.0.mlp.up_proj.weight",
+                ),
+                (
+                    "mtp.layers.0.self_attn.k_proj.weight",
+                    "mtp.layers.0.self_attn.v_proj.weight",
+                ),
+                (
+                    "mtp.layers.0.input_layernorm.weight",
+                    "mtp.layers.0.post_attention_layernorm.weight",
+                ),
+            )
+            for first, second in swaps:
+                with self.subTest(swap=(first, second)):
+                    mutated = dict(tensors)
+                    mutated[first], mutated[second] = tensors[second], tensors[first]
+                    mut_dir = root / f"swap_{first}_{second}".replace(".", "_")
+                    mut_dir.mkdir()
+                    (mut_dir / "config.json").write_text(
+                        json.dumps(raw_cfg), encoding="utf-8"
+                    )
+                    save_file(mutated, str(mut_dir / "model.safetensors"))
+                    mutated_cap = FrozenMTPCapture.from_pretrained(
+                        mut_dir, device="cpu", dtype=torch.float32
+                    )
+                    self.assertGreater(
+                        (mutated_cap(ids, hidden) - reference).abs().max().item(),
+                        1e-2,
+                    )
+
+    def test_real_qwen3_5_4b_fixture_keys_and_shapes_match_loader(self):
+        fixture_dir = Path(__file__).resolve().parents[1] / "fixtures/native/qwen3_5_4b"
+        raw_cfg = json.loads((fixture_dir / "config.json").read_text(encoding="utf-8"))
+        headers = json.loads((fixture_dir / "headers.json").read_text(encoding="utf-8"))
+        draft_cfg = build_native_mtp_config(raw_cfg)
+        model = MTPDraftModel(
+            SpecForgeDraftConfig(draft=draft_cfg),
+            backend="sdpa",
+            device="meta",
+            dtype=torch.bfloat16,
+        )
+        model.lm_head = None
+
+        mapped = {
+            _source_key_for_mtp_param(name): list(param.shape)
+            for name, param in model.state_dict().items()
+        }
+        fixture_mtp = {
+            key: meta["shape"]
+            for key, meta in headers.items()
+            if key.startswith("mtp.")
+        }
+        self.assertEqual(len(fixture_mtp), 15)
+        self.assertEqual(mapped, fixture_mtp)
+        self.assertEqual(
+            headers["model.language_model.embed_tokens.weight"]["shape"],
+            [draft_cfg.vocab_size, draft_cfg.hidden_size],
+        )
+
+    def test_rejects_unexpected_extra_mtp_tensors_and_non_causal_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_synthetic_qwen35_checkpoint(
+                root,
+                extra_tensors={"mtp.layers.1.input_layernorm.weight": torch.ones(32)},
+            )
+            with self.assertRaisesRegex(ValueError, "unsupported native MTP tensors"):
+                FrozenMTPCapture.from_pretrained(
                     root, device="cpu", dtype=torch.float32
                 )
-                self.assertIsNone(capture.model.lm_head)
-                ids = torch.tensor([3, 7, 11, 15, 19, 23], dtype=torch.long)
-                hidden = torch.randn(len(ids), 32, dtype=torch.float32)
-                full = capture(ids, hidden)
-                self.assertEqual(full.shape, (len(ids), 32))
-                self.assertTrue(torch.equal(full[0], torch.zeros(32)))
-                # Causal invariance: prefix of length n must match full[n - 1].
-                for n in (2, 4, len(ids)):
-                    prefix = capture(ids[:n], hidden[:n])
-                    torch.testing.assert_close(
-                        prefix[-1], full[n - 1], atol=1e-5, rtol=1e-5
-                    )
-                # Edge case: single-token prompt produces all-zero row 0.
-                single = capture(ids[:1], hidden[:1])
-                self.assertTrue(torch.equal(single, torch.zeros(1, 32)))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for FA2 check")
     def test_cuda_bfloat16_matches_cpu_reference(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _write_synthetic_qwen35_checkpoint(root)
-            cpu_cap = FrozenMTPCapture.from_pretrained(
-                root, device="cpu", dtype=torch.float32
-            )
+            raw_cfg, tensors = _write_synthetic_qwen35_checkpoint(root, seed=7)
             cuda_cap = FrozenMTPCapture.from_pretrained(
                 root, device="cuda:0", dtype=torch.bfloat16
             )
+            cuda_cap.warmup()
             ids = torch.tensor([3, 7, 11, 15, 19, 23], dtype=torch.long)
             hidden = torch.randn(len(ids), 32, dtype=torch.float32)
-            expected = cpu_cap(ids, hidden)
+            expected = _reference_qwen35_mtp(tensors, raw_cfg, ids, hidden)
             actual = cuda_cap(
                 ids.cuda(), hidden.to(device="cuda:0", dtype=torch.bfloat16)
             )
@@ -162,6 +448,54 @@ class FrozenMTPCaptureTest(unittest.TestCase):
             torch.testing.assert_close(
                 actual.float().cpu(), expected, atol=5e-2, rtol=5e-2
             )
+
+    def test_attention_backend_selection_and_cache_revision_forwarding(self):
+        self.assertEqual(
+            _select_backend(torch.device("cpu"), torch.float32, "auto"), "sdpa"
+        )
+        self.assertEqual(
+            _select_backend(torch.device("cpu"), torch.float32, "sdpa"), "sdpa"
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported MTP attention backend"):
+            _select_backend(torch.device("cpu"), torch.float32, "bogus")
+        with self.assertRaisesRegex(ValueError, "requires CUDA"):
+            _select_backend(torch.device("cpu"), torch.float32, "fa")
+        with (
+            patch(
+                "specforge.inference.mtp_capture._import_flash_attn_varlen",
+                side_effect=ImportError("broken ABI"),
+            ),
+            self.assertLogs("specforge.inference.mtp_capture", level="WARNING"),
+        ):
+            self.assertEqual(
+                _select_backend(torch.device("cuda:0"), torch.bfloat16, "auto"),
+                "sdpa",
+            )
+        with patch(
+            "specforge.inference.mtp_capture._import_flash_attn_varlen",
+            side_effect=ImportError("broken ABI"),
+        ):
+            with self.assertRaisesRegex(ImportError, "broken ABI"):
+                _select_backend(torch.device("cuda:0"), torch.bfloat16, "fa")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_synthetic_qwen35_checkpoint(root)
+            with patch(
+                "specforge.inference.mtp_capture.resolve_directory", return_value=root
+            ) as resolve:
+                cap = FrozenMTPCapture.from_pretrained(
+                    "org/qwen3.6-27b",
+                    device="cpu",
+                    dtype=torch.float32,
+                    cache_dir="/tmp/hf-cache",
+                    revision="rev-123",
+                    backend="sdpa",
+                )
+            resolve.assert_called_once_with(
+                "org/qwen3.6-27b", cache_dir="/tmp/hf-cache", revision="rev-123"
+            )
+            self.assertEqual(cap.backend, "sdpa")
 
     def test_rejects_unsupported_native_configs(self):
         base = {
@@ -195,6 +529,7 @@ class FrozenMTPCaptureTest(unittest.TestCase):
                 }
             },
             {"text_config": {**base["text_config"], "model_type": "llama"}},
+            {"text_config": {**base["text_config"], "is_causal": False}},
         ]
         for override in cases:
             cfg = {**base, **override}
@@ -241,6 +576,34 @@ class DMTPCapturePluginTest(unittest.TestCase):
         samples, _ = runtime.sink.submissions[0]
         torch.testing.assert_close(samples[0][3], expected)
 
+    def test_mtp_forward_exception_isolated_to_failing_request(self):
+        runtime = _runtime()
+
+        def flaky(ids, hidden):
+            if len(ids) == 3:
+                raise RuntimeError("simulated CUDA OOM")
+            return hidden + 7
+
+        runtime.mtp_capture = flaky
+        bad_spec = _spec("bad")
+        bad_spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+        ok_spec = _spec("ok")
+        ok_spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+        batch = SimpleNamespace(reqs=[_req("bad", 3, bad_spec), _req("ok", 2, ok_spec)])
+        logits = _logits_output(5)
+        expected_ok = logits.last_hidden_states[3:].clone() + 7
+        with self.assertLogs("specforge_sglang_capture.capture", level="ERROR"):
+            output = runtime.observer.after_forward(
+                batch, _forward_batch([3, 2]), logits, can_run_graph=False
+            )
+        output.copy_to_host(_host_copy).consume(batch, [])
+        self.assertIn("simulated CUDA OOM", runtime.results["bad"]["error"])
+        self.assertEqual(len(runtime.sink.submissions), 1)
+        samples, _ = runtime.sink.submissions[0]
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(samples[0][0]["sample_id"], "ok")
+        torch.testing.assert_close(samples[0][3], expected_ok)
+
     def test_missing_mtp_capability_and_multimodal_fail_request(self):
         runtime = _runtime()
         spec = _spec("dmtp")
@@ -266,8 +629,8 @@ class DMTPCapturePluginTest(unittest.TestCase):
         self.assertIn("text-only", str(runtime.results["mm"]))
         self.assertEqual(runtime.sink.submissions, [])
 
-    def test_install_validates_path_skips_non_writer_and_advertises_state(self):
-        import types
+    def test_install_uses_boolean_env_forwards_download_dir_revision_and_warms_up(self):
+        import os
 
         import specforge_sglang_capture as plugin
         from specforge_sglang_capture import capture as plugin_capture
@@ -301,70 +664,104 @@ class DMTPCapturePluginTest(unittest.TestCase):
         class _Runner:
             forward_observer = None
 
-            def __init__(self, model_path):
-                self.model_config = SimpleNamespace(model_path=model_path)
+            def __init__(self, model_path, revision=None):
+                self.model_config = SimpleNamespace(
+                    model_path=model_path, revision=revision
+                )
                 self.device = torch.device("cpu")
                 self.dtype = torch.float32
 
-        def _scheduler(model_path):
+        def _scheduler(model_path, *, download_dir=None, revision=None):
             return SimpleNamespace(
                 disaggregation_mode=_Mode.NULL,
-                tp_worker=SimpleNamespace(model_runner=_Runner(model_path)),
+                server_args=SimpleNamespace(download_dir=download_dir),
+                tp_worker=SimpleNamespace(model_runner=_Runner(model_path, revision)),
                 defer_response=lambda *a, **k: None,
                 output_streamer=SimpleNamespace(spec_capture_results=None),
             )
 
-        # Mismatched SPECFORGE_MTP_MODEL_PATH fails startup loudly.
-        with (
-            patch.dict(sys.modules, _fake_sglang_modules(attn_tp_rank=0)),
-            patch.dict("os.environ", {"SPECFORGE_MTP_MODEL_PATH": "/tmp/other"}),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "must match"):
-                plugin_capture.install(_scheduler("/tmp/target"))
-
-        # Non-writer TP rank skips loading FrozenMTPCapture, while writer loads it.
+        # Non-writer TP rank skips loading FrozenMTPCapture while recording enabled flag.
         with (
             patch.dict(sys.modules, _fake_sglang_modules(attn_tp_rank=1)),
-            patch.dict("os.environ", {"SPECFORGE_MTP_MODEL_PATH": "/tmp/target"}),
+            patch.dict("os.environ", {"SPECFORGE_SPEC_CAPTURE_MTP": "1"}),
             patch(
                 "specforge.inference.mtp_capture.FrozenMTPCapture.from_pretrained",
                 side_effect=AssertionError("non-writer must not load MTP"),
             ),
         ):
-            rt = plugin_capture.install(_scheduler("/tmp/target"))
+            non_writer_sched = _scheduler("/tmp/target")
+            rt = plugin_capture.install(non_writer_sched)
             self.addCleanup(rt.sink._executor.shutdown)
             self.assertIsNone(rt.mtp_capture)
+            self.assertTrue(rt.mtp_hidden_enabled)
 
-        sentinel = object()
+        warmed = []
+
+        class _FakeCapture:
+            backend = "sdpa"
+
+            def warmup(self):
+                warmed.append(True)
+
+        sentinel = _FakeCapture()
         with (
             patch.dict(sys.modules, _fake_sglang_modules(attn_tp_rank=0)),
-            patch.dict("os.environ", {"SPECFORGE_MTP_MODEL_PATH": "/tmp/target"}),
+            patch.dict(
+                "os.environ",
+                {
+                    "SPECFORGE_SPEC_CAPTURE_MTP": "1",
+                    "SPECFORGE_MTP_ATTENTION_BACKEND": "sdpa",
+                },
+            ),
             patch(
                 "specforge.inference.mtp_capture.FrozenMTPCapture.from_pretrained",
                 return_value=sentinel,
             ) as loader,
         ):
-            sched = _scheduler("/tmp/target")
+            sched = _scheduler(
+                "org/target", download_dir="/cache/hf", revision="abc123"
+            )
             rt = plugin_capture.install(sched)
             self.addCleanup(rt.sink._executor.shutdown)
             self.assertIs(rt.mtp_capture, sentinel)
-            loader.assert_called_once()
+            self.assertEqual(warmed, [True])
+            loader.assert_called_once_with(
+                "org/target",
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                cache_dir="/cache/hf",
+                revision="abc123",
+                backend="sdpa",
+            )
+
+        # /server_info reads from runtime state, not os.environ.
+        with patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("SPECFORGE_SPEC_CAPTURE_MTP", None)
             state = SimpleNamespace(internal_state={})
             plugin._capture_internal_state(state, sched)
             self.assertIs(state.internal_state["spec_capture_mtp_hidden"], True)
+            self.assertEqual(
+                state.internal_state["spec_capture_mtp_attention_backend"], "sdpa"
+            )
 
-        # Without SPECFORGE_MTP_MODEL_PATH, /server_info must not advertise mtp_hidden.
-        with patch.dict("os.environ", {}, clear=False):
-            import os
-
-            os.environ.pop("SPECFORGE_MTP_MODEL_PATH", None)
+        # A runtime installed without SPECFORGE_SPEC_CAPTURE_MTP does not advertise it
+        # even if the environment variable is later mutated.
+        with (
+            patch.dict(sys.modules, _fake_sglang_modules(attn_tp_rank=0)),
+            patch.dict("os.environ", {"SPECFORGE_SPEC_CAPTURE_MTP": "0"}),
+        ):
+            plain_sched = _scheduler("/tmp/target")
+            plain_rt = plugin_capture.install(plain_sched)
+            self.addCleanup(plain_rt.sink._executor.shutdown)
+        with patch.dict("os.environ", {"SPECFORGE_SPEC_CAPTURE_MTP": "1"}):
             state = SimpleNamespace(internal_state={})
-            plugin._capture_internal_state(state, sched)
+            plugin._capture_internal_state(state, plain_sched)
             self.assertNotIn("spec_capture_mtp_hidden", state.internal_state)
+            self.assertNotIn("spec_capture_mtp_attention_backend", state.internal_state)
 
 
 class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
-    def test_adapter_validates_capability_and_shape_and_cleans_up_on_mismatch(self):
+    def test_adapter_validates_capability_repeatedly_and_under_explicit_plugin(self):
         backend = _FakeMooncakeStore()
         store = MooncakeFeatureStore(
             store=backend,
@@ -391,6 +788,7 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
             aux_hidden_state_layer_ids=(1,),
             target_repr=None,
             target_hidden_size=4,
+            mtp_hidden_size=4,
         )
         task = PromptTask(
             task_id="t0",
@@ -399,11 +797,15 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
             payload={"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1]},
             max_length=3,
         )
-        sink = SpecCaptureSink(aux_layer_ids=[1])
-        sink._store = backend
-        self.addCleanup(sink._executor.shutdown)
+        no_mtp_info = {"internal_states": [{"spec_capture_backend": "plugin"}]}
+        mtp_info = {
+            "internal_states": [
+                {"spec_capture_backend": "plugin", "spec_capture_mtp_hidden": True}
+            ]
+        }
 
-        # Server /server_info without mtp_hidden capability fails fast on auto detection.
+        # T1: auto adapter does not mutate server_capture on failure; 2nd call still fails.
+        post_calls = []
         auto_adapter = SGLangServerCaptureAdapter(
             "http://capture",
             store,
@@ -411,16 +813,38 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
             algorithm="dflash",
             schema=schema,
             server_capture="auto",
-            server_info_fn=lambda *_: {
-                "internal_states": [{"spec_capture_backend": "plugin"}]
-            },
+            server_info_fn=lambda *_: no_mtp_info,
+            post_fn=lambda *a, **k: post_calls.append(a),
         )
-        with self.assertRaisesRegex(RuntimeError, "SPECFORGE_MTP_MODEL_PATH"):
-            auto_adapter._resolve_server_capture()
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "SPECFORGE_SPEC_CAPTURE_MTP=1"):
+                auto_adapter.produce_refs([task], capture=capture)
+        self.assertEqual(auto_adapter.server_capture, "auto")
+        self.assertEqual(post_calls, [])
 
-        # Shape mismatches (non-3D, batch != 1, wrong width) must return
-        # non-retryable ServerCaptureFailure and abort Mooncake keys.
-        def _run_bad_meta(mutator, expected_regex):
+        # T1: explicit server_capture="plugin" also checks /server_info before /generate.
+        plugin_adapter = SGLangServerCaptureAdapter(
+            "http://capture",
+            store,
+            run_id="r",
+            algorithm="dflash",
+            schema=schema,
+            server_capture="plugin",
+            server_info_fn=lambda *_: no_mtp_info,
+            post_fn=lambda *a, **k: post_calls.append(a),
+        )
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "SPECFORGE_SPEC_CAPTURE_MTP=1"):
+                plugin_adapter.produce_refs([task], capture=capture)
+        self.assertEqual(post_calls, [])
+
+        sink = SpecCaptureSink(aux_layer_ids=[1])
+        sink._store = backend
+        self.addCleanup(sink._executor.shutdown)
+
+        # Shape mismatches (non-3D, batch != 1, wrong width, missing mtp_hidden_size)
+        # must return non-retryable ServerCaptureFailure and abort Mooncake keys.
+        def _run_bad_meta(mutator, expected_regex, *, cap=capture):
             def post_mutated(url, json_body, timeout):
                 spec = _request_specs(json_body)[0]
                 res = sink.put_samples(
@@ -436,9 +860,10 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
                 algorithm="dflash",
                 schema=schema,
                 server_capture="plugin",
+                server_info_fn=lambda *_: mtp_info,
                 post_fn=post_mutated,
             )
-            res = bad_adapter.produce_refs([task], capture=capture)[0]
+            res = bad_adapter.produce_refs([task], capture=cap)[0]
             self.assertIsInstance(res, ServerCaptureFailure)
             self.assertFalse(res.retryable)
             self.assertRegex(res.reason, expected_regex)
@@ -459,6 +884,24 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
             lambda r: r["features"]["mtp_hidden_states"].update({"shape": [1, 3, 8]}),
             r"mtp last-dim 8 != expected 4",
         )
+        # T8: capture.mtp_hidden_size must be explicit (no silent target_hidden_size fallback).
+        no_mtp_size = CaptureConfig.from_strategy(
+            required_features=(
+                "input_ids",
+                "loss_mask",
+                "hidden_states",
+                "mtp_hidden_states",
+            ),
+            aux_hidden_state_layer_ids=(1,),
+            target_repr=None,
+            target_hidden_size=4,
+            mtp_hidden_size=None,
+        )
+        _run_bad_meta(
+            lambda r: None,
+            r"without capture\.mtp_hidden_size configured",
+            cap=no_mtp_size,
+        )
 
     def test_offline_client_rejects_missing_mtp_server_info(self):
         layout = OfflineCaptureLayout(
@@ -478,26 +921,50 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
                 }
             ],
         }
-        with self.assertRaisesRegex(ValueError, "SPECFORGE_MTP_MODEL_PATH"):
+        with self.assertRaisesRegex(ValueError, "SPECFORGE_SPEC_CAPTURE_MTP=1"):
             OfflineCaptureClient(
                 ["http://capture"],
                 target_model_path="target",
                 capture_layers=[1],
                 layout=layout,
                 target_hidden_size=4,
+                mtp_hidden_size=4,
                 server_info_fn=lambda *_: info,
             )
 
-    def test_capture_contract_and_managed_local_launch_plan_inject_mtp_env(self):
-        from specforge.launch_plan import build_launch_plan
+    def test_capture_contract_launch_plan_and_preflight_probe_mtp_module(self):
+        from specforge.launch_plan import _managed_preflight, build_launch_plan
         from specforge.training.capture_contract import resolve_server_capture_contract
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = target_directory(root / "target")
-            draft = dmtp_model_config()
             data_file = root / "train.jsonl"
             data_file.write_text('{"conversations": []}\n', encoding="utf-8")
+
+            # T8: mismatched mtp_features.hidden_size (48 != target 32) fails at contract resolution.
+            bad_cfg = run_config(
+                target,
+                dmtp_model_config(),
+                initialization={},
+                data={"train_data_path": str(data_file), "dataloader_num_workers": 0},
+                deployment={
+                    "mode": "disaggregated",
+                    "trainer": {"nnodes": 1, "nproc_per_node": 1},
+                    "disaggregated": {
+                        "control_dir": str(root / "bad-control"),
+                        "backend": "mooncake",
+                        "server_urls": ["http://127.0.0.1:30000"],
+                    },
+                },
+            )
+            bad_resolved = resolve_run(bad_cfg)
+            with self.assertRaisesRegex(ValueError, r"mtp_features\.hidden_size"):
+                resolve_server_capture_contract(
+                    bad_resolved.config, algorithm=bad_resolved.algorithm
+                )
+
+            draft = _dmtp_server_capture_draft()
             cfg = run_config(
                 target,
                 draft,
@@ -529,12 +996,24 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
             self.assertEqual(
                 contract.mtp_hidden_size, draft.spec_config.mtp_features.hidden_size
             )
+
+            probed_modules = []
+
+            def record_probe(_command, modules):
+                probed_modules.append(tuple(modules))
+                return []
+
             plan = build_launch_plan(
                 resolved.config,
                 algorithm=resolved.algorithm,
                 config_path=str(root / "cfg.yaml"),
                 env={},
-                capture_module_probe=lambda _command, _modules: [],
+                capture_module_probe=record_probe,
+            )
+            self.assertEqual(len(probed_modules), 1)
+            self.assertIn(
+                "specforge.inference.mtp_capture:FrozenMTPCapture",
+                probed_modules[0],
             )
             server_services = [
                 s
@@ -543,15 +1022,60 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
             ]
             self.assertEqual(len(server_services), 1)
             self.assertEqual(
-                server_services[0].command.env["SPECFORGE_MTP_MODEL_PATH"],
-                str(target),
+                server_services[0].command.env["SPECFORGE_SPEC_CAPTURE_MTP"],
+                "1",
+            )
+
+            # T7: missing FrozenMTPCapture in a split capture env fails auto detection
+            # and explicit plugin preflight with the pip install --no-deps -e . hint.
+            missing_plan = build_launch_plan(
+                resolved.config,
+                algorithm=resolved.algorithm,
+                config_path=str(root / "cfg.yaml"),
+                env={},
+                capture_module_probe=lambda _cmd, mods: [
+                    m for m in mods if "mtp_capture" in m
+                ],
+            )
+            self.assertIsNotNone(missing_plan.server_capture_error)
+            self.assertIn(
+                "pip install --no-deps -e .", missing_plan.server_capture_error
+            )
+
+            explicit_plan = build_launch_plan(
+                resolved.config,
+                algorithm=resolved.algorithm,
+                config_path=str(root / "cfg.yaml"),
+                env={"DISAGG_SERVER_CAPTURE": "plugin"},
+            )
+            with (
+                patch(
+                    "specforge.launch_plan.shutil.which",
+                    return_value="/bin/mooncake_master",
+                ),
+                patch(
+                    "specforge.launch_plan.importlib.util.find_spec",
+                    return_value=object(),
+                ),
+                patch(
+                    "specforge.launch_plan._missing_capture_modules",
+                    return_value=["specforge.inference.mtp_capture:FrozenMTPCapture"],
+                ) as missing_probe,
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, r"pip install --no-deps -e \."
+                ):
+                    _managed_preflight(explicit_plan)
+            self.assertIn(
+                "specforge.inference.mtp_capture:FrozenMTPCapture",
+                missing_probe.call_args.args[1],
             )
 
     def test_offline_capture_to_canonical_dmtp_training_step(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = target_directory(root / "target")
-            draft = dmtp_model_config()
+            draft = _dmtp_server_capture_draft()
             cfg = run_config(target, draft, initialization={})
             resolved = resolve_run(cfg)
             offline_provider = resolved.algorithm.providers.offline_for("text")
@@ -652,6 +1176,111 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
             with torch.no_grad():
                 model.mtp_fusion.fc.weight -= 1e-2 * model.mtp_fusion.fc.weight.grad
             self.assertFalse(torch.equal(before, model.mtp_fusion.fc.weight))
+
+
+class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
+    def test_dmtp_diagnostics_use_dmtp_names_and_t1_conditioned_walk_step(self):
+        # Walk with anchors [1, 3, 4, 6] and suffix counts [1, 2, 0, 2]:
+        # - Visit anchor 1: count=1 -> step = 1 + 2 = 3, resume_at = 1 + 3 = 4.
+        # - Skip anchor 3 (< 4).
+        # - Visit anchor 4: count=0 -> step = 0 + 2 = 2, resume_at = 4 + 2 = 6.
+        # - Visit anchor 6: count=2 -> step = 2 + 2 = 4, resume_at = 6 + 4 = 10.
+        # Total = 3 + 2 + 4 = 9 over 3 visited anchors.
+        anchors = torch.tensor([[1, 3, 4, 6]], dtype=torch.long)
+        accepted = torch.tensor([[1.0, 2.0, 0.0, 2.0]], dtype=torch.float32)
+        valid = torch.tensor([[True, True, True, True]])
+        num, den = compute_walk_accepted_length_terms(
+            accepted, anchors, valid, step_offset=2
+        )
+        self.assertAlmostEqual(num.item(), 9.0)
+        self.assertAlmostEqual(den.item(), 3.0)
+
+        # End-to-end DMTPObjective diagnostics emit dmtp/* (never dflash/*).
+        torch.manual_seed(0)
+        draft = _dmtp_server_capture_draft()
+        model = build_draft_model(draft, backend="sdpa", dtype=torch.float32)
+        runtime = build_objective_model(model, options={"num_anchors": 4})
+        seq_len = 10
+        batch = {
+            "input_ids": torch.arange(seq_len, dtype=torch.long).unsqueeze(0),
+            "loss_mask": torch.tensor(
+                [[0, 1, 1, 1, 1, 1, 1, 1, 1, 1]], dtype=torch.long
+            ),
+            "hidden_states": torch.randn(1, seq_len, 64),
+            "mtp_hidden_states": torch.randn(1, seq_len, 32),
+        }
+        result = runtime(batch, step=0, total_steps=1, collect_detailed_metrics=True)
+        ratio_keys = set(result.ratios.keys())
+        sum_keys = set(result.sums.keys())
+        self.assertFalse(any(k.startswith("dflash/") for k in ratio_keys | sum_keys))
+        self.assertIn("dmtp/hard_label/t1_conditioned_walk_accepted_length", ratio_keys)
+        self.assertIn(
+            "dmtp/hard_label/t1_conditioned_unary_greedy_accepted_length", ratio_keys
+        )
+        self.assertIn("dmtp/hard_label/block_count", sum_keys)
+        walk_num, walk_den = result.ratios[
+            "dmtp/hard_label/t1_conditioned_walk_accepted_length"
+        ]
+        # Every visited DMTP round advances at least 2 tokens conditioned on T1.
+        self.assertGreaterEqual(walk_num.item() / walk_den.item(), 2.0)
+
+    def test_dmtp_never_selects_anchor_zero_even_when_loss_mask_zero_is_one(self):
+        draft = _dmtp_server_capture_draft()
+        batch = {
+            "input_ids": torch.arange(8, dtype=torch.long).unsqueeze(0),
+            "loss_mask": torch.ones((1, 8), dtype=torch.long),
+            "hidden_states": torch.randn(1, 8, 64),
+            "mtp_hidden_states": torch.randn(1, 8, 32),
+        }
+        # Anchor capacity with min_anchor=1 drops pair (0, 1): 6 pairs instead of 7.
+        cap = prepare_anchor_capacity(batch, draft, min_anchor=1)
+        self.assertEqual(cap["anchor_capacity"].numel(), 6)
+
+        # Device-side prepare_blocks never picks anchor 0.
+        blocks = prepare_blocks(
+            draft,
+            batch,
+            num_anchors=16,
+            input_offset=1,
+            label_offset=1,
+            context_offset=-1,
+            min_anchor=1,
+        )
+        kept = blocks.anchors[blocks.keep]
+        self.assertEqual(kept.tolist(), [1, 2, 3, 4, 5, 6])
+
+        # Host-side host_anchor_inputs never picks anchor 0 either.
+        drawn = host_anchor_inputs(
+            batch,
+            num_anchors=16,
+            seed=42,
+            sample_ids=["s0"],
+            epoch=0,
+            min_anchor=1,
+        )
+        self.assertEqual(
+            drawn["anchors"][drawn["anchor_keep"]].tolist(), [1, 2, 3, 4, 5, 6]
+        )
+
+        # ObjectiveModel.host_inputs propagates DMTP's min_anchor=1 for both modes.
+        model = build_draft_model(draft, backend="sdpa", dtype=torch.float32)
+        dev_runtime = build_objective_model(model, options={"num_anchors": 16})
+        self.assertEqual(
+            dev_runtime.host_inputs(batch, sample_ids=["s0"], epoch=0)[
+                "anchor_capacity"
+            ].numel(),
+            6,
+        )
+        host_runtime = build_objective_model(
+            model,
+            options={"num_anchors": 16},
+            anchor_sampling="host",
+            anchor_seed=42,
+        )
+        host_out = host_runtime.host_inputs(batch, sample_ids=["s0"], epoch=0)
+        self.assertEqual(
+            host_out["anchors"][host_out["anchor_keep"]].tolist(), [1, 2, 3, 4, 5, 6]
+        )
 
 
 if __name__ == "__main__":

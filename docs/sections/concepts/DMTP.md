@@ -21,7 +21,7 @@ verification procedure. [DFlash2](./DFlash2.md) describes one of the parallel
 draft architectures that can be used inside DMTP.
 
 [Method blog](https://sylvan820.github.io/D-MTP/) ·
-[Training implementation](https://github.com/sgl-project/SpecForge/tree/feat/dmtp-plugin) ·
+[Training implementation](#training) ·
 [Inference implementation](https://github.com/Sylvan820/sglang-dmtp/tree/dmtp-qsa-four-slot-20261113) ·
 [SGLang PR #50270](https://github.com/sgl-project/sglang/pull/50270)
 
@@ -89,7 +89,7 @@ T1                   = input_ids[a + 1]
 ```
 
 - Captured tensors are taken after the native MTP final RMSNorm, before `lm_head`.
-- Row `0` is zero padding and is never selected as a training anchor.
+- Row `0` is zero padding and is masked out of DMTP anchor selection (`min_anchor = 1`).
 - Target context visible to a block ends before anchor `a` (`context_end_offset = -1`).
 - Native MTP uses SGLang's shifted-prefill positions (`0 .. L - 2` for rows `1 .. L - 1`)
   and retains causal history across the entire single-document request.
@@ -112,14 +112,22 @@ pip install --no-deps -e .
 ```
 
 Launch the target server with `SPECFORGE_SPEC_CAPTURE=1` and
-`SPECFORGE_MTP_MODEL_PATH` pointing to the same unquantized dense Qwen3.5/3.6
-checkpoint as `--model-path` (in `managed_local` mode, the SpecForge launcher
-sets `SPECFORGE_MTP_MODEL_PATH` automatically):
+`SPECFORGE_SPEC_CAPTURE_MTP=1` against an unquantized dense Qwen3.5/3.6
+checkpoint (in `managed_local` mode, the SpecForge launcher sets
+`SPECFORGE_SPEC_CAPTURE_MTP=1` automatically). Set `SPECFORGE_MTP_ATTENTION_BACKEND`
+to `fa`, `sdpa`, or `auto` (default) to control the frozen MTP attention kernel.
+
+> [!NOTE]
+> On the writer rank (attention TP rank 0), the plugin loads a second copy of the
+> token embeddings (~2.5 GB for `248320 × 5120` in bf16) plus the native MTP layer
+> (~0.85 GB), roughly 3.4 GB in total, inside the `Scheduler.__init__` hook after
+> SGLang sizes its memory pools from `--mem-fraction-static`. Leave headroom with
+> `--mem-fraction-static 0.8` (or lower if needed).
 
 ```bash
 export SGLANG_PLUGINS=specforge_spec_capture
 export SPECFORGE_SPEC_CAPTURE=1
-export SPECFORGE_MTP_MODEL_PATH=/path/to/Qwen3.6-27B
+export SPECFORGE_SPEC_CAPTURE_MTP=1
 export MOONCAKE_MASTER_SERVER_ADDR=127.0.0.1:35551
 export MOONCAKE_METADATA_SERVER=http://127.0.0.1:35880/metadata
 export MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
@@ -132,10 +140,12 @@ python -m sglang.launch_server \
   --return-aux-hidden-state-layer-ids 1 16 31 46 61 \
   --return-hidden-states-mode full \
   --chunked-prefill-size -1 \
+  --mem-fraction-static 0.8 \
   --port 30000
 ```
 
-When enabled, `/server_info` advertises `spec_capture_mtp_hidden: true`.
+When enabled, `/server_info` advertises `spec_capture_mtp_hidden: true` along
+with `spec_capture_mtp_attention_backend` on the writer rank.
 
 ### Online disaggregated training
 

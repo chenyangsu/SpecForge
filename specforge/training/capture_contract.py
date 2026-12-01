@@ -52,11 +52,14 @@ def resolve_server_capture_contract(
             f"resolved server capture layer ids must be unique, got {layers!r}"
         )
 
-    mtp_hidden_size = (
-        int(draft_cfg["spec_config"]["mtp_features"]["hidden_size"])
-        if streaming.layout.mtp_hidden_feature is not None
-        else None
-    )
+    mtp_hidden_size = None
+    if streaming.layout.mtp_hidden_feature is not None:
+        mtp_hidden_size = int(draft_cfg["spec_config"]["mtp_features"]["hidden_size"])
+        if mtp_hidden_size != int(hidden_size):
+            raise ValueError(
+                f"server capture requires mtp_features.hidden_size ({mtp_hidden_size}) "
+                f"to match target hidden_size ({int(hidden_size)})"
+            )
     return ServerCaptureContract(
         method=streaming.capture_method,
         aux_layer_ids=tuple(layers),

@@ -192,9 +192,10 @@ training, and is part of the resume contract.
 Canonical records use the tensor names listed above; EAGLE records using legacy
 `hidden_state` / `aux_hidden_state` names must be regenerated with the canonical
 capture layout or explicitly converted. The generic offline preparation and
-server capture adapters now supply unshifted canonical records. DMTP currently
-accepts offline records with `mtp_hidden_states`; the generic capture service
-cannot produce frozen-MTP features and DMTP streaming fails validation.
+server capture adapters now supply unshifted canonical records. DMTP supports both offline `.ckpt` records and disaggregated server capture
+(online streaming or offline preparation via `scripts/prepare_hidden_states.py`)
+when the SGLang capture plugin runs with `SPECFORGE_SPEC_CAPTURE_MTP=1` to
+produce `mtp_hidden_states` alongside `hidden_states`.
 
 Training supports the attention backends declared by each objective, DDP/FSDP,
 and USP for objectives that declare sequence-parallel support. Frozen target

@@ -43,7 +43,7 @@ _QUANTIZED_DTYPES = {
 }
 
 
-def _validate_unquantized(name, ref):
+def validate_unquantized(name, ref):
     info = ref.info
     if info.is_meta:
         raise ValueError(
@@ -83,7 +83,7 @@ def make_weight_plan(
     weights, bindings = dict(weights), dict(bindings or {})
     # Check selected sources before reporting their scale tensors as unexpected.
     for name, ref in (*weights.items(), *bindings.items()):
-        _validate_unquantized(name, ref)
+        validate_unquantized(name, ref)
     allowed, strict = set(allow_new), set(strict_copies)
     if (weights.keys() | allowed) - state.keys():
         raise ValueError(

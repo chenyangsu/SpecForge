@@ -78,7 +78,7 @@ class OfflineCaptureClient:
                     and state.get("spec_capture_mtp_hidden") is not True
                 ):
                     raise ValueError(
-                        f"{url}: mtp_hidden capture requires SPECFORGE_MTP_MODEL_PATH"
+                        f"{url}: mtp_hidden capture requires SPECFORGE_SPEC_CAPTURE_MTP=1"
                     )
         aux = "aux_hidden_states" if layout.aux_feature is not None else None
         last = "last_hidden_states" if layout.last_hidden_feature is not None else None
@@ -101,6 +101,7 @@ class OfflineCaptureClient:
                 timeout_s=timeout_s,
                 target_model_version=target_model_path,
                 server_capture="plugin",
+                server_info_fn=server_info_fn,
                 post_fn=post_fn,
             )
             for url in self.urls

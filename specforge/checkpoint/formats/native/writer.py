@@ -13,7 +13,7 @@ from specforge.checkpoint.initialization import resolve_bindings
 from specforge.checkpoint.native import resolve_native_target
 from specforge.checkpoint.resolve import resolve_directory, target_configuration
 from specforge.checkpoint.tensors import TensorStore
-from specforge.checkpoint.weight_plan import _QUANTIZED_DTYPES, _validate_unquantized
+from specforge.checkpoint.weight_plan import _QUANTIZED_DTYPES, validate_unquantized
 
 
 def require(condition, message):
@@ -62,7 +62,7 @@ def write_native(
     )
     bindings = resolve_bindings(config, store, text)
     for name, ref in bindings.items():
-        _validate_unquantized(name, ref)
+        validate_unquantized(name, ref)
         require(
             ref.info.dtype.is_floating_point,
             f"{name}: native binding requires unquantized floating weights",

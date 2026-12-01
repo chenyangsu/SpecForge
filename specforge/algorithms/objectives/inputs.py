@@ -80,12 +80,12 @@ class Blocks:
     layer_inputs: tuple[LayerInputs, ...]
 
 
-def prepare_anchor_capacity(batch, config):
+def prepare_anchor_capacity(batch, config, *, min_anchor: int = 0):
     """Encode the host-side valid-anchor count in a tensor shape before H2D."""
     if batch["loss_mask"].device.type != "cpu":
         return {}
     valid = valid_tokens(batch)
-    count = batch_shapes.anchor_capacity(valid)
+    count = batch_shapes.anchor_capacity(valid, min_anchor=min_anchor)
     return {"anchor_capacity": torch.empty(count, dtype=torch.bool)}
 
 
@@ -125,7 +125,7 @@ def sample_seed(seed, sample_id, epoch):
 
 
 def host_anchor_inputs(
-    batch, *, num_anchors, seed, sample_ids, epoch, draws_per_anchor=0
+    batch, *, num_anchors, seed, sample_ids, epoch, draws_per_anchor=0, min_anchor=0
 ):
     """Anchors drawn on the host, with one generator per visit of a sample.
 
@@ -156,6 +156,9 @@ def host_anchor_inputs(
             batch[name] = batch[name].cpu()
     supervised = valid_tokens(batch)
     valid = supervised[:, :-1] & supervised[:, 1:]
+    if min_anchor > 0:
+        valid = valid.clone()
+        valid[:, :min_anchor] = False
     if len(sample_ids) != valid.shape[0]:
         raise ValueError(
             f"{len(sample_ids)} sample ids for a batch of {valid.shape[0]} rows"
@@ -190,6 +193,7 @@ def prepare_blocks(
     input_offset=0,
     context_offset=0,
     prefix=False,
+    min_anchor=0,
 ):
     """Sample adjacent supervised anchors and isolate each independent draft block.
 
@@ -205,6 +209,9 @@ def prepare_blocks(
     if "lengths" in batch and batch["lengths"].numel() > ids.shape[0]:
         raise ValueError("block objectives require unpacked sequences")
     valid = supervised[:, :-1] & supervised[:, 1:]
+    if min_anchor > 0:
+        valid = valid.clone()
+        valid[:, :min_anchor] = False
     if "anchors" in batch:
         anchors, keep = batch["anchors"], batch["anchor_keep"]
         if anchors.shape != keep.shape or anchors.shape[0] != ids.shape[0]:

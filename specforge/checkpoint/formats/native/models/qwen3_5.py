@@ -1,12 +1,25 @@
 """Dense Qwen3.5 MTP configuration, validation and merge-back layout."""
 
+from collections.abc import Mapping
+
 from specforge.checkpoint.native import register_native_target
+from specforge.config.draft import DraftConfig
+from specforge.config.draft.architecture import MTPSpec
+from specforge.config.draft.architecture.features import FinalHiddenFeatureSpec
 from specforge.config.draft.attention import GQASpec
 from specforge.config.draft.codec.components import decode_component
+from specforge.config.draft.layer import LayerSpec
+from specforge.config.draft.logits import NoLogitTransformSpec
 from specforge.config.draft.mlp import DenseFFNSpec
 from specforge.config.draft.norm import RMSNormSpec
 from specforge.config.draft.residual import StandardResidualSpec
 from specforge.config.draft.rope import DefaultRoPESpec, MultiAxisRoPESpec
+
+MTP_WEIGHT_PREFIXES = (
+    ("backbone.layers.", "mtp.layers."),
+    ("backbone.final_norm.", "mtp.norm."),
+    ("fusion.", "mtp."),
+)
 
 
 def validate_target(config, target):
@@ -117,16 +130,84 @@ def _fields(config):
     }
 
 
+def build_native_mtp_config(raw_config: Mapping) -> DraftConfig:
+    """Build and validate a canonical MTPDraftModel config from target config.json."""
+    text = raw_config.get("text_config", raw_config)
+    if raw_config.get("quantization_config") or text.get("quantization_config"):
+        raise ValueError(
+            "mtp_hidden capture requires an unquantized native MTP checkpoint"
+        )
+    if text.get("model_type") != "qwen3_5_text" or text.get("num_experts", 0):
+        raise ValueError(
+            "mtp_hidden capture currently supports dense Qwen3.5/3.6 text MTP"
+        )
+    if text.get("mtp_num_hidden_layers", 1) != 1:
+        raise ValueError("mtp_hidden capture requires a single native MTP layer")
+    if text.get("mtp_use_dedicated_embeddings", False):
+        raise ValueError("dedicated MTP embeddings are not supported")
+
+    rope = decode_target_rope(text)
+    hidden_size = int(text["hidden_size"])
+    vocab_size = int(text["vocab_size"])
+    norm = RMSNormSpec(
+        eps=float(text["rms_norm_eps"]),
+        weight_offset=1,
+        has_weight=True,
+    )
+    attention = GQASpec(
+        num_attention_heads=int(text["num_attention_heads"]),
+        num_key_value_heads=int(text["num_key_value_heads"]),
+        head_dim=int(text["head_dim"]),
+        qk_norm=True,
+        qk_norm_position="before_rope",
+        qk_norm_scope="head",
+        qk_norm_config=None,
+        attention_bias=False,
+        output_gate=bool(text["attn_output_gate"]),
+        is_causal=True,
+        sliding_window=None,
+        attention_dropout=float(text.get("attention_dropout", 0.0)),
+        rope_parameters=None,
+    )
+    mlp = DenseFFNSpec(
+        intermediate_size=int(text["intermediate_size"]),
+        hidden_act=str(text["hidden_act"]),
+    )
+    draft_config = DraftConfig(
+        architecture="MTPDraftModel",
+        hidden_size=hidden_size,
+        vocab_size=vocab_size,
+        draft_vocab_size=vocab_size,
+        max_position_embeddings=int(text["max_position_embeddings"]),
+        initializer_range=0.02,
+        tie_word_embeddings=False,
+        attention_configs={"full_attention": attention},
+        mlp_configs={"default": mlp},
+        conv_configs={},
+        layer_configs={
+            "full_attention": LayerSpec(attention="full_attention", mlp="default")
+        },
+        layer_types=("full_attention",),
+        norm_config=norm,
+        residual_config=StandardResidualSpec(),
+        rope_parameters=rope,
+        spec_config=MTPSpec(
+            target_features=FinalHiddenFeatureSpec(hidden_size=hidden_size)
+        ),
+        target_bindings=("embed_tokens", "lm_head"),
+        target_logit_transform=NoLogitTransformSpec(),
+    )
+    # Reuse the canonical native Qwen3.5/3.6 validator as the single source of truth.
+    validate_target(draft_config, text)
+    return draft_config
+
+
 def export(config, state, source, payload, output, *, copy_target=False):
     from ..writer import write_native
 
     weights = {}
     for name, tensor in state.items():
-        for old, new in (
-            ("backbone.layers.", "mtp.layers."),
-            ("backbone.final_norm.", "mtp.norm."),
-            ("fusion.", "mtp."),
-        ):
+        for old, new in MTP_WEIGHT_PREFIXES:
             if name.startswith(old):
                 weights[new + name[len(old) :]] = tensor
                 break
